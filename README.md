@@ -1,0 +1,294 @@
+# fash — Fast Shell
+
+`fash` is a persistent remote shell for machines on a private network (WireGuard,
+Tailscale, LAN, or loopback). It keeps PTYs alive inside a per-user daemon
+(`fashd`) and connects to them from a thin native client (`fash`) over **QUIC
+with mutual TLS 1.3**.
+
+- **No cold shell, no handshake wait:** the daemon keeps a pool of pre-warmed
+  shells, and the client reconnects with 0-RTT TLS early data using tickets
+  persisted on disk.
+- **Sessions survive disconnects:** detach and reattach to the same PTY; recent
+  output is replayed from a ring buffer.
+- **Out-of-band control:** raw PTY bytes travel on one QUIC stream while control
+  frames (`Resize`, `UrgentSignal`, `Detach`, `KillSession`, …) travel on a
+  separate stream so `Ctrl-C` works even during an output flood.
+- **mTLS everywhere:** the server requires a client certificate
+  (`WebPkiClientVerifier`) and the client pins a private CA; TLS 1.3 only.
+- **Boring, auditable security:** fail-closed permissions on configs and keys,
+  explicit bind addresses (wildcards refused unless explicitly allowed), and an
+  unprivileged `systemd --user` service.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design contract, wire
+protocol, state machine, and security model.
+
+## Workspace Layout
+
+```
+crates/fash-proto   Shared protocol types, framing, TLS builders, permission checks
+crates/fashd        Persistent QUIC/mTLS daemon (PTY engine, warm pool, registry)
+crates/fash         Thin native client (raw terminal, detach, reconnect, 0-RTT)
+scripts/gen-certs.sh   Generate a private mTLS CA + server/client certificates
+scripts/bench.sh       Self-contained loopback benchmark
+deploy/fashd.service   Hardened systemd --user unit
+vendor/rustls       Minimal patch exposing TLS 1.3 ticket serialization for 0-RTT
+```
+
+## Requirements
+
+- Linux (tested on x86_64; the daemon uses Unix PTYs and `libc` interface lookup)
+- Rust 1.85+ and Cargo (workspace pins `rust-version = "1.85"`)
+- OpenSSL CLI (1.1.1+, 3.x, or 4.x) for `scripts/gen-certs.sh` / tests
+- `bash` for the helper scripts
+- `systemd` user manager for `deploy/fashd.service` (optional)
+
+The vendored `rustls` patch in `vendor/rustls` is wired in via
+`[patch.crates-io]` in the root `Cargo.toml`; no extra setup is required.
+The first build may need network access to fetch crates.
+
+## Build
+
+```bash
+cargo build --release
+# binaries: target/release/fashd, target/release/fash
+```
+
+Install them on `PATH`, for example:
+
+```bash
+install -Dm755 target/release/fashd ~/.local/bin/fashd
+install -Dm755 target/release/fash  ~/.local/bin/fash
+```
+
+## Quick Start (single machine / loopback)
+
+1. **Generate a private CA and certificates** (defaults to `~/.config/fash`,
+   keys `0600`, directory `0700`):
+
+   ```bash
+   scripts/gen-certs.sh
+   # or: scripts/gen-certs.sh ~/.config/fash 'IP:127.0.0.1,DNS:localhost'
+   ```
+
+   This writes `ca.crt`, `ca.key`, `server.crt`, `server.key`, `client.crt`,
+   `client.key`. For a real remote host, run the script once and distribute
+   only what each side needs:
+   - **server:** `ca.crt`, `server.crt`, `server.key`
+   - **client:** `ca.crt`, `client.crt`, `client.key`
+
+   The server certificate's SAN must match the client's `server_name` (an IP
+   SAN for an address, or a DNS SAN for a hostname). Keep private keys `0600`.
+
+2. **Write the daemon config** `~/.config/fash/fashd.toml` (mode `0600`):
+
+   ```toml
+   [network]
+   bind_ip = "10.8.0.2"          # or: interface = "wg0"
+   port = 7420
+   keepalive_interval_secs = 5
+   max_idle_timeout_secs = 30
+
+   [tls]
+   ca_cert = "ca.crt"            # relative paths resolve next to this file
+   server_cert = "server.crt"
+   server_key = "server.key"
+
+   [pty]
+   shell = "/bin/bash"           # optional; defaults to $SHELL
+   prewarm_count = 1
+   max_sessions = 32
+   replay_buffer_bytes = 65536
+   default_term = "xterm-256color"
+   ```
+
+   `chmod 600 ~/.config/fash/fashd.toml ~/.config/fash/*.key`
+
+3. **Run the daemon:**
+
+   ```bash
+   fashd --config ~/.config/fash/fashd.toml
+   # or install the user service, see "Running as a systemd user service"
+   ```
+
+4. **Write the client config** `~/.config/fash/config.toml` (mode `0600`):
+
+   ```toml
+   [defaults]
+   ca_cert = "ca.crt"
+   client_cert = "client.crt"
+   client_key = "client.key"
+   detach_key = "]"              # Ctrl-] ; or "\u001d" for a literal byte
+
+   [hosts.dev]
+   address = "10.8.0.2"
+   port = 7420
+   server_name = "10.8.0.2"      # TLS SNI / certificate identity
+   ```
+
+   Validate it with:
+
+   ```bash
+   fash config check
+   ```
+
+5. **Use it:**
+
+   ```bash
+   fash dev               # attach to the most recent session, or create one
+   fash ls                # list live sessions
+   fash new work          # create a named session
+   fash attach work       # attach by name or id
+   fash kill work         # terminate a session (SIGHUP, then SIGKILL)
+   fash -H dev ls         # pick a host profile with a subcommand
+   fash 10.8.0.2:7420     # ad-hoc host[:port] using [defaults] certificates
+   ```
+
+   If exactly one host profile exists (or one is named `default`), the host
+   argument can be omitted for `fash`, `fash new`, `fash ls`, etc.
+
+### Detaching and reconnecting
+
+Inside an attached session:
+
+- **`Ctrl-]` then `d`** — detach locally; the remote PTY and shell keep running.
+- **`Ctrl-]` then `Ctrl-]`** — send a literal `0x1d` byte to the remote shell.
+- **`Ctrl-]` then anything else** — send `0x1d` followed by that byte.
+- **`Ctrl-C` / `Ctrl-\` / `Ctrl-Z`** are delivered as out-of-band `UrgentSignal`
+  control frames, so they interrupt the remote foreground job even while the
+  data stream is saturated with output.
+
+If the connection drops unexpectedly while attached, the client reconnects
+silently to the same session ID with exponential backoff (250 ms → 4 s,
+jittered), using 0-RTT when a cached TLS ticket is available, and replays the
+ring-buffer snapshot (`Attached.replay_bytes`) before resuming live output.
+
+TLS 1.3 session tickets are stored under
+`$XDG_STATE_HOME/fash/tickets` (default `~/.local/state/fash/tickets`),
+directory `0700`, files `0600`, keyed by server name. They are consumed on use
+and replaced by fresh post-handshake tickets.
+
+### Creating configs that are accepted
+
+Both config parsers use `#[serde(deny_unknown_fields)]`; unknown fields are a
+hard error. Config files and private keys must have **no group/other permission
+bits** (`mode & 0o077 == 0`, e.g. `0600`); otherwise loading fails closed. The
+daemon refuses `0.0.0.0` / `::` bind addresses unless started with
+`--allow-insecure-bind`.
+
+## Running as a systemd user service
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/fashd.service ~/.config/systemd/user/fashd.service
+# Edit ExecStart if fashd is not at ~/.local/bin/fashd
+systemctl --user daemon-reload
+systemctl --user enable --now fashd
+systemctl --user status fashd
+journalctl --user -u fashd -f
+```
+
+To keep the service (and its PTYs) running after logout without lingering SSH
+sessions, enable lingering once: `loginctl enable-linger "$USER"`.
+
+The unit runs as the unprivileged user with `NoNewPrivileges=true`,
+`PrivateTmp=true`, `ProtectSystem=strict`, etc. It deliberately does not set
+`ProtectHome`, because shells spawned inside sessions must be able to read and
+write the user's home directory. The daemon handles `SIGTERM`/`SIGINT` by
+closing the QUIC endpoint and killing/reaping every session.
+
+## Configuration Reference
+
+### Server (`~/.config/fash/fashd.toml`, strict)
+
+| Section | Field | Default | Notes |
+| --- | --- | --- | --- |
+| `[network]` | `bind_ip` | — | Explicit IP to bind; mutually exclusive with `interface` |
+| `[network]` | `interface` | — | Use the first address of this interface |
+| `[network]` | `port` | `7420` | UDP port |
+| `[network]` | `keepalive_interval_secs` | `5` | QUIC keepalive |
+| `[network]` | `max_idle_timeout_secs` | `30` | QUIC idle timeout |
+| `[tls]` | `ca_cert` | required | CA used to verify client certificates |
+| `[tls]` | `server_cert` | required | Server certificate chain (PEM) |
+| `[tls]` | `server_key` | required | Server private key (PEM, `0600`) |
+| `[pty]` | `shell` | `$SHELL` / `/bin/sh` | Shell executable |
+| `[pty]` | `prewarm_count` | `1` | Warm shells kept ready |
+| `[pty]` | `max_sessions` | `32` | Hard cap on live sessions (warm + active) |
+| `[pty]` | `replay_buffer_bytes` | `65536` | Ring buffer persisted per session for reconnect replay |
+| `[pty]` | `default_term` | `xterm-256color` | `TERM` inside sessions (`COLORTERM=truecolor`) |
+
+Relative TLS paths are resolved against the directory containing `fashd.toml`;
+`~` expands to `$HOME`.
+
+### Client (`~/.config/fash/config.toml`, strict)
+
+| Section | Field | Default | Notes |
+| --- | --- | --- | --- |
+| `[defaults]` | `ca_cert`, `client_cert`, `client_key` | — | Used by raw host targets; per-host values override |
+| `[defaults]` | `detach_key` | `]` (Ctrl-]) | Single character or literal control byte |
+| `[hosts.<name>]` | `address` | required | IP or hostname; may include `:port` |
+| `[hosts.<name>]` | `port` | `7420` | UDP port |
+| `[hosts.<name>]` | `server_name` | `address` | TLS SNI / certificate SAN match |
+| `[hosts.<name>]` | `ca_cert`, `client_cert`, `client_key` | from defaults | Relative to config file |
+| `[hosts.<name>]` | `detach_key` | from defaults | Per-host override |
+
+## Testing & Development
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The test suite includes:
+
+- **Unit tests** in `fash-proto` (frame encode/decode roundtrips, incremental
+  stream decoding, strict TOML/schema parsing, permission checks, TLS provider
+  install), `fashd` (ring buffer wrap-around, session ID generation, daemon
+  config validation/bind rules/permissions), and `fash` (client config parsing,
+  ticket store atomic persistence and permissions, detach state machine, CLI
+  parsing).
+- **Loopback integration tests** (`crates/fashd/tests/integration.rs`) using
+  real OpenSSL-generated certificates and the real `quinn`/`rustls` stack:
+  mTLS attach/echo and RPCs, wrong-CA and untrusted-client rejection, live
+  resize verified with `stty size`, detach/reattach preserving environment and
+  replaying output, warm-pool replenishment and `KillSession` reaping with no
+  zombies, `seq 1 500000` flood interrupted via out-of-band `UrgentSignal`,
+  natural-exit final output and `SessionExited` delivery, takeover of an
+  existing session, and cross-`Transport` 0-RTT ticket persistence/acceptance.
+
+## Benchmark
+
+```bash
+scripts/bench.sh
+# tune with env vars:
+FASH_BENCH_ITERS=50 FASH_BENCH_LINES=500000 scripts/bench.sh
+FASH_BENCH_SKIP_BUILD=1 scripts/bench.sh
+```
+
+`bench.sh` builds release binaries, starts a temporary loopback `fashd` with
+fresh certificates in a temp directory (isolating TLS tickets via
+`XDG_STATE_HOME`), and reports:
+
+- cold `fash ls` latency (no cached ticket),
+- average/min/max `fash ls` over N process invocations
+  (startup + QUIC connect + RPC),
+- average/min/max attach + `exit` latency over M runs (warm-pool attach),
+- output throughput for `seq 1 N` over a single attached session PTY.
+
+## Troubleshooting
+
+- **`insecure permissions 0644 on ...`** — `chmod 600` the config file and every
+  private key (`chmod 700` the containing directory).
+- **`refusing to bind wildcard address`** — set an explicit `bind_ip` or
+  `interface` in `[network]`. Only use `--allow-insecure-bind` for deliberate
+  testing, never on an untrusted network.
+- **TLS handshake failures** — check that `server.crt` has a SAN matching the
+  client's `server_name` (`IP:...` for IP addresses, `DNS:...` for hostnames),
+  that the client trusts the server's CA (`ca.crt`), and that the server's
+  `[tls].ca_cert` is the CA that signed `client.crt`.
+- **`unknown field ...` when starting** — both configs reject unknown keys;
+  remove typos or unsupported options.
+- **0-RTT not attempted** — the ticket directory may be missing/empty or the
+  previous connection may not have lived long enough to receive a
+  `NewSessionTicket`. Normal 1-RTT reconnects still work; a fresh ticket is
+  issued on the next successful handshake.

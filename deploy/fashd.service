@@ -1,0 +1,32 @@
+[Unit]
+Description=fashd — persistent QUIC/mTLS shell daemon (Fast Shell)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Install the binary at ~/.local/bin/fashd (or adjust this path) and keep
+# fashd.toml plus its TLS material under ~/.config/fash/.
+ExecStart=%h/.local/bin/fashd --config %h/.config/fash/fashd.toml
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+KillSignal=SIGTERM
+TimeoutStopSec=10
+LimitNOFILE=65536
+
+# Unprivileged user service hardening. Spawned shells still need to read and
+# write the user's home directory, so ProtectHome is intentionally NOT set.
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=default.target
