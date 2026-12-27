@@ -22,7 +22,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectKernelTunables=true
-ProtectKernelModules=true
+# Not ProtectKernelModules: some unprivileged user managers (e.g. systemd 259
+# on Ubuntu 26.04) fail to launch the service with status 218/CAPABILITIES.
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true

@@ -303,6 +303,7 @@ dependencies = [
  "clap",
  "crossterm",
  "fash-proto",
+ "libc",
  "quinn",
  "rustls",
  "serde",

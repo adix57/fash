@@ -99,8 +99,15 @@ impl Transport {
         } else {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
         };
-        let mut endpoint = Endpoint::client(bind_addr)
+        let socket = std::net::UdpSocket::bind(bind_addr)
             .with_context(|| format!("bind QUIC client socket on {bind_addr}"))?;
+        let mut endpoint = Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(crate::udp::FragmentingRuntime),
+        )
+        .with_context(|| format!("create QUIC client endpoint on {bind_addr}"))?;
         endpoint.set_default_client_config(client_config);
         Ok(Self {
             target,

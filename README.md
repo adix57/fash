@@ -286,6 +286,12 @@ fresh certificates in a temp directory (isolating TLS tickets via
   client's `server_name` (`IP:...` for IP addresses, `DNS:...` for hostnames),
   that the client trusts the server's CA (`ca.crt`), and that the server's
   `[tls].ca_cert` is the CA that signed `client.crt`.
+- **Handshake times out even though the server is running** — verify the
+  server firewall allows UDP 7420 on the VPN interface and that `fashd`
+  listens on the expected IP. QUIC needs a path MTU of at least 1228 bytes for
+  its padded Initial packet; `fash` allows IP fragmentation on its client
+  socket so paths with a smaller MTU (some Tailscale/VPN/container setups)
+  still work, at the cost of fragmented packets.
 - **`unknown field ...` when starting** — both configs reject unknown keys;
   remove typos or unsupported options.
 - **0-RTT not attempted** — the ticket directory may be missing/empty or the

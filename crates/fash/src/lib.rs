@@ -5,6 +5,7 @@ pub mod client;
 pub mod config;
 pub mod term;
 pub mod tickets;
+mod udp;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
