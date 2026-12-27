@@ -1,0 +1,96 @@
+# Benchmarks: fash vs OpenSSH
+
+Measurements taken on **2026-12-28** against commit `d56d7cf`, over a real
+Tailscale path:
+
+- Client: workspace container (`100.101.31.30`)
+- Server: `oxastra` (`100.119.117.48`)
+- `fash`: release build installed at `~/.local/bin/fash`
+- `ssh`: OpenSSH with `Compression=no`
+- Server `fashd`: idle, unprivileged user service, configured shell `/bin/bash`
+- SSH default login shell: `zsh`
+
+The network path was noisy during the run. Ping RTT averaged ~207–215 ms,
+with a minimum of 23 ms and a maximum of 386 ms (0% packet loss). Raw path
+throughput was also low: a non-PTY 1 MiB SSH download measured ~0.055 MB/s
+and upload ~0.15 MB/s.
+
+All benchmark samples completed with zero errors, and no sessions were left
+behind on the server.
+
+## 1. Connection + one-shot RPC
+
+Command: `ssh -i ~/.ssh/oxastra -o Compression=no adix57@100.119.117.48 true`
+versus `fash ls`. Cold fash runs used a fresh `XDG_STATE_HOME`, so no cached
+TLS ticket was available.
+
+30 samples each:
+
+| Test | Median | Mean | p95 | Min | Max |
+|---|---:|---:|---:|---:|---:|
+| `ssh host true` | 2063.5 ms | 2130.2 ms | 2872.5 ms | 1123.2 ms | 3316.2 ms |
+| `fash ls` (warm ticket) | **404.5 ms** | **395.9 ms** | **630.2 ms** | 104.6 ms | 1447.5 ms |
+| `fash ls` (cold, no ticket) | 415.5 ms | 663.9 ms | 1636.7 ms | 105.5 ms | 1739.1 ms |
+
+**Result:** fash was ~5.1× faster at median for warm connections and ~5.0×
+faster for cold connections. Warm tickets noticeably improved the tail
+(p95 630.2 ms vs 1636.7 ms cold).
+
+## 2. Fresh PTY session startup
+
+Measured from spawning the local PTY client until a marker command executed
+on the remote shell (`printf` output observed). Fash sessions were created
+with `fash new`; SSH used `ssh -tt`.
+
+8 samples each:
+
+| Test | Median | Mean | p95 | Min | Max |
+|---|---:|---:|---:|---:|---:|
+| `fash new` (bash) | **616.3 ms** | **799.1 ms** | 1819.9 ms | 209.0 ms | 1819.9 ms |
+| `ssh -tt` default login shell (zsh) | 4557.5 ms | 4541.5 ms | 5120.0 ms | 3907.2 ms | 5120.0 ms |
+| `ssh -tt host /bin/bash` (matched shell) | 2578.7 ms | 2651.1 ms | 3481.6 ms | 2354.3 ms | 3481.6 ms |
+
+**Result:** fash was ~7.4× faster than default SSH, or ~4.2× faster when
+SSH was forced to use the same `/bin/bash` shell as fashd.
+
+## 3. Interactive command RTT
+
+Measured on persistent PTY sessions, both running remote `/bin/bash`, from
+writing a `printf` command to observing its marker output. Rounds were
+alternated between fash and SSH.
+
+40 rounds each:
+
+| Tool | Median | Mean | p95 | Min | Max |
+|---|---:|---:|---:|---:|---:|
+| `fash` | **40.0 ms** | **76.7 ms** | 205.2 ms | 19.9 ms | 255.0 ms |
+| `ssh` | 60.2 ms | 105.9 ms | 205.4 ms | 21.7 ms | 388.0 ms |
+
+**Result:** fash had a ~33% lower median RTT (40.0 ms vs 60.2 ms). The p95
+was effectively identical because both are dominated by Tailscale jitter.
+
+## 4. Bulk output: `seq 1 500000`
+
+Measured over persistent PTYs with `stty -echo -onlcr`. Each run produced
+~3.39 MB:
+
+| Tool | Run times (s) | Mean time | Mean throughput | Median throughput |
+|---|---|---:|---:|---:|
+| `fash` | 44.36, 45.47, 40.60, 53.96 | **46.10 s** | **0.074 MB/s** | **0.0755 MB/s** |
+| `ssh` | 65.33, 52.22, 47.78, 51.82 | 54.29 s | 0.063 MB/s | 0.0652 MB/s |
+
+**Result:** fash averaged ~17% higher throughput.
+
+This test is heavily network-bound rather than protocol-limited: the raw
+non-PTY SSH download over the same path measured only ~0.055 MB/s. The
+absolute numbers reflect the Tailscale path; the relative comparison is
+what matters here.
+
+## Summary
+
+| Benchmark | Result |
+|---|---|
+| Connection / one-shot RPC | fash ~5× faster at median |
+| Fresh interactive session | fash ~4.2–7.4× faster depending on SSH shell |
+| Interactive RTT | fash 33% lower median (40.0 ms vs 60.2 ms) |
+| Bulk output (`seq 1 500000`) | fash ~17% higher mean throughput, both path-limited |
