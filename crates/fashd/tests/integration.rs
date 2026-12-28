@@ -54,6 +54,21 @@ async fn mtls_attach_echo_and_rpc() -> Result<()> {
 }
 
 #[tokio::test]
+async fn system_server_routes_mapped_client_certificate() -> Result<()> {
+    let mut server = TestServer::start_system(0, 8).await?;
+    let transport = Transport::new(server.target("system-tickets")).await?;
+    let mut session = transport
+        .open_attach(None, Some("system-user"), 80, 24)
+        .await?;
+    let out = send_and_expect(&mut session, "printf 'MAPPED\\n'", "MAPPED", T).await?;
+    assert!(contains(&out, b"MAPPED"));
+    assert_eq!(transport.list_sessions().await?.len(), 1);
+    detach_and_close(&mut session).await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_wrong_ca_and_untrusted_client() -> Result<()> {
     let mut server = TestServer::start(0, 4).await?;
     let other = tempfile::tempdir()?;

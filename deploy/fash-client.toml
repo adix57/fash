@@ -1,0 +1,17 @@
+# Per-user fash client configuration.
+
+[defaults]
+detach_key = "]" # Ctrl-] by default.
+# ca_cert = "ca.crt"
+# client_cert = "client.crt"
+# client_key = "client.key"
+
+# Add a host profile and set its address before connecting by profile name.
+# [hosts.server]
+# address = "100.64.0.10"
+# port = 7420
+# server_name = "server.example" # Must match the server certificate SAN.
+# ca_cert = "ca.crt"             # Overrides [defaults] when set.
+# client_cert = "client.crt"
+# client_key = "client.key"
+# detach_key = "]"

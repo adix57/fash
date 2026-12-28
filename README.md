@@ -287,6 +287,67 @@ bits** (`mode & 0o077 == 0`, e.g. `0600`); otherwise loading fails closed. The
 daemon refuses `0.0.0.0` / `::` bind addresses unless started with
 `--allow-insecure-bind`.
 
+## Running as a system-wide multi-user service
+
+`fashd --system` runs one root-owned daemon and creates each shell as its
+mapped Unix account. Client certificates are mapped by SHA-256 fingerprint,
+and each account gets a separate session manager: users can list, attach to,
+and kill only their own sessions. The daemon requires root in this mode and
+refuses mappings to the root account. Existing per-user daemon mode remains
+available.
+
+Create `/etc/fash/config.toml` as root. The system mode uses this one file;
+TLS paths may be absolute or relative to `/etc/fash`.
+
+```toml
+[network]
+interface = "tailscale0"
+port = 7420
+
+[tls]
+ca_cert = "ca.crt"
+server_cert = "server.crt"
+server_key = "server.key"
+
+[pty]
+prewarm_count = 1
+max_sessions = 32
+
+[[auth.users]]
+unix_user = "adix57"
+client_cert_sha256 = "replace-with-64-lowercase-hex-digits"
+```
+
+Get a client certificate fingerprint on the machine holding that user's client
+certificate with `openssl x509 -in client.crt -outform DER | sha256sum`. Add one
+`[[auth.users]]` entry per Unix account and use a distinct client certificate
+for each account. The client continues using its ordinary per-user
+`~/.config/fash/config.toml` with that certificate.
+
+Keep `/etc/fash/config.toml` and `server.key` root-owned with mode `0600`; the
+certificates can be root-owned and readable. Install the binaries and system unit:
+
+```bash
+sudo make install
+```
+
+The first install creates `/etc/fash/config.toml` with system daemon defaults
+and commented options. It also creates `~/.config/fash/config.toml` for the
+client and `~/.config/fash/fashd.toml` for per-user daemon mode, with the
+invoking user's ownership and private permissions. Existing config files are
+left intact. Edit `/etc/fash/config.toml`, install its TLS files, and replace
+the example certificate mapping before starting the system service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now fashd
+sudo systemctl status fashd
+```
+
+The system unit is installed under `/usr/local/lib/systemd/system/fashd.service`
+and starts `fashd --system --config /etc/fash/config.toml`. Stop any per-user
+`fashd` already listening on the same address and port before enabling it.
+
 ## Running as a systemd user service
 
 ```bash
@@ -310,7 +371,7 @@ closing the QUIC endpoint and killing/reaping every session.
 
 ## Configuration Reference
 
-### Server (`~/.config/fash/fashd.toml`, strict)
+### Server (`~/.config/fash/fashd.toml` or `/etc/fash/config.toml`, strict)
 
 | Section | Field | Default | Notes |
 | --- | --- | --- | --- |
@@ -327,6 +388,8 @@ closing the QUIC endpoint and killing/reaping every session.
 | `[pty]` | `max_sessions` | `32` | Hard cap on live sessions (warm + active) |
 | `[pty]` | `replay_buffer_bytes` | `65536` | Ring buffer persisted per session for reconnect replay |
 | `[pty]` | `default_term` | `xterm-256color` | `TERM` inside sessions (`COLORTERM=truecolor`) |
+| `[[auth.users]]` | `unix_user` | — | System mode: local Unix account for this client certificate |
+| `[[auth.users]]` | `client_cert_sha256` | — | System mode: SHA-256 fingerprint of the client's leaf certificate |
 
 Relative TLS paths are resolved against the directory containing `fashd.toml`;
 `~` expands to `$HOME`.

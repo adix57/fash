@@ -465,6 +465,14 @@ address = "10.8.0.3"
 "#;
 
     #[test]
+    fn installed_client_template_has_valid_config_syntax() {
+        let cfg =
+            ClientConfig::from_toml_str(include_str!("../../../deploy/fash-client.toml")).unwrap();
+        assert_eq!(cfg.defaults.detach_key.as_deref(), Some("]"));
+        assert!(cfg.hosts.is_empty());
+    }
+
+    #[test]
     fn parses_strict_schema_and_resolves_paths() {
         let cfg = ClientConfig::from_toml_str(VALID).unwrap();
         assert_eq!(cfg.hosts.len(), 2);

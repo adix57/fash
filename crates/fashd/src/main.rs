@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -46,12 +48,23 @@ fn spawn_signal_task(shutdown: CancellationToken) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let raw_args: Vec<_> = std::env::args_os().collect();
+    if raw_args
+        .get(1)
+        .is_some_and(|arg| arg == OsStr::new("__fash_spawn_user"))
+    {
+        std::process::exit(fashd::session::spawn_user_helper(&raw_args[2..]));
+    }
     let cli = Cli::parse();
     init_tracing();
     install_crypto_provider().context("initialise TLS crypto provider")?;
 
+    if cli.system && unsafe { libc::geteuid() } != 0 {
+        anyhow::bail!("--system must be run as root (use sudo or systemd system service)");
+    }
     let config_path = match cli.config {
         Some(path) => path,
+        None if cli.system => std::path::PathBuf::from("/etc/fash/config.toml"),
         None => default_config_path().context("resolve default config path")?,
     };
     let cfg = ServerConfig::load(&config_path)
@@ -59,7 +72,19 @@ async fn main() -> Result<()> {
     let bind_addr = cfg
         .resolve_bind_addr(cli.allow_insecure_bind)
         .context("resolve bind address")?;
-    let pty_settings = cfg.pty_settings().context("resolve PTY settings")?;
+    let pty_settings = if cli.system {
+        None
+    } else {
+        Some(cfg.pty_settings().context("resolve PTY settings")?)
+    };
+    let user_settings = if cli.system {
+        Some(
+            cfg.system_user_settings()
+                .context("resolve system user mappings")?,
+        )
+    } else {
+        None
+    };
 
     let quic_config = build_server_config(
         &cfg.tls.ca_cert,
@@ -75,12 +100,30 @@ async fn main() -> Result<()> {
     let local_addr = endpoint.local_addr().context("query bound address")?;
     tracing::info!(%local_addr, "fashd listening");
 
-    let manager = SessionManager::start(pty_settings).await;
-
     let shutdown = CancellationToken::new();
     spawn_signal_task(shutdown.clone())?;
 
-    let serve_result = server::serve(endpoint, manager.clone(), shutdown).await;
-    manager.shutdown().await;
-    serve_result
+    if let Some(user_settings) = user_settings {
+        let mut managers = HashMap::with_capacity(user_settings.len());
+        for (fingerprint, settings) in user_settings {
+            let user = settings
+                .user
+                .as_ref()
+                .map(|user| user.username.as_str())
+                .unwrap_or("unknown");
+            tracing::info!(user, "starting user session pool");
+            managers.insert(fingerprint, SessionManager::start(settings).await);
+        }
+        let serve_result = server::serve_system(endpoint, managers.clone(), shutdown).await;
+        for manager in managers.values() {
+            manager.shutdown().await;
+        }
+        serve_result
+    } else {
+        let manager =
+            SessionManager::start(pty_settings.context("missing single-user PTY settings")?).await;
+        let serve_result = server::serve(endpoint, manager.clone(), shutdown).await;
+        manager.shutdown().await;
+        serve_result
+    }
 }

@@ -1,0 +1,28 @@
+[Unit]
+Description=fashd — multi-user persistent QUIC/mTLS shell daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/bin/fashd --system --config /etc/fash/config.toml
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_CHOWN CAP_KILL CAP_SETUID CAP_SETGID
+ProtectSystem=full
+ProtectHome=no
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

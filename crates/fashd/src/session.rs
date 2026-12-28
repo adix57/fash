@@ -10,6 +10,7 @@ use portable_pty::{
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::SystemUser;
 use crate::lock;
 use crate::ring::RingBuffer;
 
@@ -34,6 +35,7 @@ pub enum SessionError {
 #[derive(Debug, Clone)]
 pub struct SpawnOptions {
     pub shell: String,
+    pub user: Option<SystemUser>,
     pub default_term: String,
     pub replay_buffer_bytes: usize,
     pub cols: u16,
@@ -98,11 +100,13 @@ impl Session {
         let cols = opts.cols.max(1);
         let rows = opts.rows.max(1);
         let shell = opts.shell.clone();
+        let user = opts.user.clone();
         let term = opts.default_term.clone();
-        let raw =
-            tokio::task::spawn_blocking(move || spawn_pty_blocking(&shell, &term, cols, rows))
-                .await
-                .map_err(|e| SessionError::Join(e.to_string()))??;
+        let raw = tokio::task::spawn_blocking(move || {
+            spawn_pty_blocking(&shell, user.as_ref(), &term, cols, rows)
+        })
+        .await
+        .map_err(|e| SessionError::Join(e.to_string()))??;
 
         let RawPty {
             master,
@@ -417,8 +421,85 @@ impl Session {
     }
 }
 
+/// Internal command entry point used by root-owned system fashd PTYs.
+/// It verifies the account mapping again, initializes supplementary groups,
+/// drops all real/effective/saved IDs, and then replaces itself with the shell.
+#[cfg(unix)]
+pub fn spawn_user_helper(args: &[std::ffi::OsString]) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+
+    fn fail(message: impl std::fmt::Display) -> i32 {
+        eprintln!("fashd user spawn failed: {message}");
+        126
+    }
+
+    if unsafe { libc::geteuid() } != 0 {
+        return fail("helper must be invoked by the root system daemon");
+    }
+    if args.len() != 5 {
+        return fail("invalid internal spawn arguments");
+    }
+    let parse_id = |value: &std::ffi::OsStr| value.to_string_lossy().parse::<u32>();
+    let Ok(uid) = parse_id(&args[0]) else {
+        return fail("invalid uid");
+    };
+    let Ok(gid) = parse_id(&args[1]) else {
+        return fail("invalid gid");
+    };
+    let Some(username) = args[2].to_str() else {
+        return fail("invalid username");
+    };
+    let home = &args[3];
+    let Some(shell) = args[4].to_str() else {
+        return fail("invalid shell path");
+    };
+    let account = match nix::unistd::User::from_name(username) {
+        Ok(Some(account)) if account.uid.as_raw() == uid && account.gid.as_raw() == gid => account,
+        Ok(_) => return fail("Unix account changed since session creation"),
+        Err(error) => return fail(error),
+    };
+    let username_c = match std::ffi::CString::new(account.name.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return fail(error),
+    };
+    if let Err(error) = nix::unistd::initgroups(&username_c, nix::unistd::Gid::from_raw(gid)) {
+        return fail(error);
+    }
+    if let Err(error) = nix::unistd::setresgid(
+        nix::unistd::Gid::from_raw(gid),
+        nix::unistd::Gid::from_raw(gid),
+        nix::unistd::Gid::from_raw(gid),
+    ) {
+        return fail(error);
+    }
+    if let Err(error) = nix::unistd::setresuid(
+        nix::unistd::Uid::from_raw(uid),
+        nix::unistd::Uid::from_raw(uid),
+        nix::unistd::Uid::from_raw(uid),
+    ) {
+        return fail(error);
+    }
+    let home_c = match std::ffi::CString::new(home.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return fail(error),
+    };
+    if unsafe { libc::chdir(home_c.as_ptr()) } != 0 {
+        return fail(std::io::Error::last_os_error());
+    }
+    let error = std::process::Command::new(shell).exec();
+    fail(error)
+}
+
+#[cfg(not(unix))]
+pub fn spawn_user_helper(_args: &[std::ffi::OsString]) -> i32 {
+    eprintln!("fashd system user spawning requires Unix");
+    126
+}
+
 fn spawn_pty_blocking(
     shell: &str,
+    user: Option<&SystemUser>,
     term: &str,
     cols: u16,
     rows: u16,
@@ -434,7 +515,45 @@ fn spawn_pty_blocking(
         .map_err(|e| SessionError::Pty(e.to_string()))?;
     let PtyPair { slave, master } = pair;
 
-    let mut cmd = CommandBuilder::new(shell);
+    #[cfg(unix)]
+    if let Some(user) = user {
+        use std::os::unix::ffi::OsStrExt;
+        let tty = master
+            .tty_name()
+            .ok_or_else(|| SessionError::Pty("PTY slave has no device path".into()))?;
+        let tty_c = std::ffi::CString::new(tty.as_os_str().as_bytes())
+            .map_err(|e| SessionError::Pty(e.to_string()))?;
+        if unsafe { libc::chown(tty_c.as_ptr(), user.uid, user.gid) } != 0 {
+            return Err(SessionError::Pty(format!(
+                "assign PTY to Unix user {}: {}",
+                user.username,
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+
+    let mut cmd = if let Some(user) = user {
+        let helper = std::env::current_exe().map_err(|e| SessionError::Pty(e.to_string()))?;
+        let mut cmd = CommandBuilder::new(helper);
+        cmd.arg("__fash_spawn_user");
+        cmd.arg(user.uid.to_string());
+        cmd.arg(user.gid.to_string());
+        cmd.arg(&user.username);
+        cmd.arg(&user.home);
+        cmd.arg(shell);
+        cmd.env_clear();
+        cmd.env("HOME", &user.home);
+        cmd.env("USER", &user.username);
+        cmd.env("LOGNAME", &user.username);
+        cmd.env("SHELL", shell);
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        // The root helper must start outside the user's private home. It
+        // changes to the account home only after dropping credentials.
+        cmd.cwd("/");
+        cmd
+    } else {
+        CommandBuilder::new(shell)
+    };
     cmd.env("TERM", term);
     cmd.env("COLORTERM", "truecolor");
 
@@ -486,6 +605,33 @@ fn generate_session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_user_spawn_runs_shell_with_mapped_uid() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let Some(account) = nix::unistd::User::from_name("nobody").unwrap() else {
+            return;
+        };
+        let user = SystemUser {
+            username: account.name,
+            uid: account.uid.as_raw(),
+            gid: account.gid.as_raw(),
+            home: "/tmp".into(),
+            shell: "/bin/sh".into(),
+        };
+        let raw = spawn_pty_blocking("/bin/sh", Some(&user), "xterm-256color", 80, 24).unwrap();
+        let mut writer = raw.writer;
+        writer.write_all(b"id -u\nexit\n").unwrap();
+        writer.flush().unwrap();
+        let mut reader = raw.reader;
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).unwrap();
+        assert!(String::from_utf8_lossy(&output).contains(&user.uid.to_string()));
+        let mut child = raw.child;
+        child.wait().unwrap();
+    }
 
     #[test]
     fn session_ids_are_unique_and_hex() {

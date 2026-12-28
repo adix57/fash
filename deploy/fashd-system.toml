@@ -1,0 +1,29 @@
+# System-wide fashd configuration.
+# Fill in TLS files and at least one auth.users mapping before starting fashd.
+
+[network]
+# Bind locally by default. Change to an address or interface reachable by clients.
+bind_ip = "127.0.0.1"
+# interface = "tailscale0" # Alternative to bind_ip; do not set both.
+port = 7420
+keepalive_interval_secs = 5
+max_idle_timeout_secs = 30
+
+[tls]
+# Paths are relative to /etc/fash unless absolute.
+ca_cert = "ca.crt"
+server_cert = "server.crt"
+server_key = "server.key"
+
+[pty]
+# shell = "/bin/bash" # By default, use each mapped account's login shell.
+prewarm_count = 1
+max_sessions = 32
+replay_buffer_bytes = 65536
+default_term = "xterm-256color"
+
+# Add one certificate mapping per Unix account. Fingerprint command:
+# openssl x509 -in client.crt -outform DER | sha256sum
+[[auth.users]]
+unix_user = "REPLACE_WITH_UNIX_USERNAME"
+client_cert_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

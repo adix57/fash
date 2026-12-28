@@ -37,6 +37,19 @@ impl TestServer {
         max_sessions: usize,
         replay_buffer_bytes: usize,
     ) -> Result<Self> {
+        Self::start_mode(prewarm, max_sessions, replay_buffer_bytes, false).await
+    }
+
+    pub async fn start_system(prewarm: usize, max_sessions: usize) -> Result<Self> {
+        Self::start_mode(prewarm, max_sessions, 64 * 1024, true).await
+    }
+
+    async fn start_mode(
+        prewarm: usize,
+        max_sessions: usize,
+        replay_buffer_bytes: usize,
+        system_mode: bool,
+    ) -> Result<Self> {
         let dir = tempfile::tempdir().context("create temp dir")?;
         let certs = dir.path().join("certs");
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -71,6 +84,7 @@ impl TestServer {
 
         let settings = PtySettings {
             shell: shell.to_string_lossy().into_owned(),
+            user: None,
             prewarm_count: prewarm,
             max_sessions,
             replay_buffer_bytes,
@@ -88,7 +102,17 @@ impl TestServer {
         let endpoint = Endpoint::server(server_config, "127.0.0.1:0".parse()?)?;
         let addr = endpoint.local_addr()?;
         let shutdown = CancellationToken::new();
-        let task = tokio::spawn(server::serve(endpoint, manager.clone(), shutdown.clone()));
+        let task = if system_mode {
+            let client_certs = fash_proto::load_certs(&certs.join("client.crt"))?;
+            let fingerprint = server::client_certificate_sha256(client_certs[0].as_ref());
+            tokio::spawn(server::serve_system(
+                endpoint,
+                std::collections::HashMap::from([(fingerprint, manager.clone())]),
+                shutdown.clone(),
+            ))
+        } else {
+            tokio::spawn(server::serve(endpoint, manager.clone(), shutdown.clone()))
+        };
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         Ok(Self {

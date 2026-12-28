@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,32 @@ pub struct ServerConfig {
     pub tls: TlsConfig,
     #[serde(default)]
     pub pty: PtyConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Client certificate fingerprint to Unix account mappings used by system mode.
+    #[serde(default)]
+    pub users: Vec<ClientUserMapping>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientUserMapping {
+    pub client_cert_sha256: String,
+    pub unix_user: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemUser {
+    pub username: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: PathBuf,
+    pub shell: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -95,6 +122,7 @@ fn default_term() -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtySettings {
     pub shell: String,
+    pub user: Option<SystemUser>,
     pub prewarm_count: usize,
     pub max_sessions: usize,
     pub replay_buffer_bytes: usize,
@@ -248,6 +276,37 @@ impl ServerConfig {
                 ));
             }
         }
+        let mut fingerprints = BTreeSet::new();
+        let mut unix_users = BTreeSet::new();
+        for mapping in &self.auth.users {
+            if mapping.unix_user.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "auth.users unix_user must not be empty".into(),
+                ));
+            }
+            if mapping.client_cert_sha256.len() != 64
+                || !mapping
+                    .client_cert_sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "client_cert_sha256 for '{}' must be 64 hexadecimal characters",
+                    mapping.unix_user
+                )));
+            }
+            if !fingerprints.insert(mapping.client_cert_sha256.to_ascii_lowercase()) {
+                return Err(ConfigError::Validation(
+                    "auth.users contains a duplicate client certificate fingerprint".into(),
+                ));
+            }
+            if !unix_users.insert(mapping.unix_user.clone()) {
+                return Err(ConfigError::Validation(format!(
+                    "auth.users contains more than one client certificate for Unix user '{}'",
+                    mapping.unix_user
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -266,11 +325,72 @@ impl ServerConfig {
         }
         Ok(PtySettings {
             shell,
+            user: None,
             prewarm_count: self.pty.prewarm_count,
             max_sessions: self.pty.max_sessions,
             replay_buffer_bytes: self.pty.replay_buffer_bytes,
             default_term: self.pty.default_term.clone(),
         })
+    }
+
+    /// Resolve configured certificate mappings to Unix accounts for system mode.
+    pub fn system_user_settings(&self) -> Result<Vec<(String, PtySettings)>, ConfigError> {
+        if self.auth.users.is_empty() {
+            return Err(ConfigError::Validation(
+                "system mode requires at least one auth.users mapping".into(),
+            ));
+        }
+        let mut result = Vec::with_capacity(self.auth.users.len());
+        for mapping in &self.auth.users {
+            let account = nix::unistd::User::from_name(&mapping.unix_user)
+                .map_err(|e| {
+                    ConfigError::Validation(format!(
+                        "look up Unix user '{}': {e}",
+                        mapping.unix_user
+                    ))
+                })?
+                .ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "Unix user '{}' does not exist",
+                        mapping.unix_user
+                    ))
+                })?;
+            if account.uid.as_raw() == 0 {
+                return Err(ConfigError::Validation(
+                    "system-mode mappings to the root account are not allowed".into(),
+                ));
+            }
+            let shell = self
+                .pty
+                .shell
+                .clone()
+                .unwrap_or_else(|| account.shell.to_string_lossy().into_owned());
+            if shell.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "Unix user '{}' has no usable login shell",
+                    mapping.unix_user
+                )));
+            }
+            let user = SystemUser {
+                username: account.name.clone(),
+                uid: account.uid.as_raw(),
+                gid: account.gid.as_raw(),
+                home: account.dir,
+                shell: shell.clone(),
+            };
+            result.push((
+                mapping.client_cert_sha256.to_ascii_lowercase(),
+                PtySettings {
+                    shell,
+                    user: Some(user),
+                    prewarm_count: self.pty.prewarm_count,
+                    max_sessions: self.pty.max_sessions,
+                    replay_buffer_bytes: self.pty.replay_buffer_bytes,
+                    default_term: self.pty.default_term.clone(),
+                },
+            ));
+        }
+        Ok(result)
     }
 
     /// Resolve the UDP bind address, applying the VPN-only wildcard refusal.
@@ -393,6 +513,60 @@ server_key = "server.key"
         assert_eq!(cfg.pty.max_sessions, 32);
         assert_eq!(cfg.pty.replay_buffer_bytes, 64 * 1024);
         assert_eq!(cfg.pty.default_term, "xterm-256color");
+    }
+
+    #[test]
+    fn installed_user_daemon_template_has_valid_config_syntax() {
+        let cfg =
+            ServerConfig::from_toml_str(include_str!("../../../deploy/fashd-user.toml")).unwrap();
+        assert_eq!(cfg.network.bind_ip, Some("127.0.0.1".parse().unwrap()));
+        assert!(cfg.auth.users.is_empty());
+    }
+
+    #[test]
+    fn installed_system_template_has_valid_config_syntax() {
+        let cfg =
+            ServerConfig::from_toml_str(include_str!("../../../deploy/fashd-system.toml")).unwrap();
+        assert_eq!(cfg.network.bind_ip, Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(cfg.auth.users.len(), 1);
+    }
+
+    #[test]
+    fn parses_system_certificate_user_mappings() {
+        let mut text = VALID.to_string();
+        text.push_str("\n[[auth.users]]\nunix_user = \"adix57\"\nclient_cert_sha256 = \"");
+        text.push_str(&"ab".repeat(32));
+        text.push_str("\"\n");
+        let cfg = ServerConfig::from_toml_str(&text).unwrap();
+        assert_eq!(cfg.auth.users.len(), 1);
+        assert_eq!(cfg.auth.users[0].unix_user, "adix57");
+        assert_eq!(cfg.auth.users[0].client_cert_sha256, "ab".repeat(32));
+    }
+
+    #[test]
+    fn rejects_bad_or_duplicate_system_user_mappings() {
+        let mut bad_hash = VALID.to_string();
+        bad_hash
+            .push_str("\n[[auth.users]]\nunix_user = \"adix57\"\nclient_cert_sha256 = \"bad\"\n");
+        assert!(ServerConfig::from_toml_str(&bad_hash).is_err());
+
+        let mut duplicate = VALID.to_string();
+        for fingerprint in ["ab".repeat(32), "AB".repeat(32)] {
+            duplicate.push_str(&format!(
+                "\n[[auth.users]]\nunix_user = \"same-user\"\nclient_cert_sha256 = \"{fingerprint}\"\n"
+            ));
+        }
+        assert!(ServerConfig::from_toml_str(&duplicate).is_err());
+    }
+
+    #[test]
+    fn system_mode_refuses_root_account_mapping() {
+        let mut text = VALID.to_string();
+        text.push_str("\n[[auth.users]]\nunix_user = \"root\"\nclient_cert_sha256 = \"");
+        text.push_str(&"ab".repeat(32));
+        text.push_str("\"\n");
+        let cfg = ServerConfig::from_toml_str(&text).unwrap();
+        assert!(cfg.system_user_settings().is_err());
     }
 
     #[test]

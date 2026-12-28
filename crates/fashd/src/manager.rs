@@ -138,6 +138,7 @@ impl SessionManager {
     fn spawn_options(&self, cols: u16, rows: u16) -> SpawnOptions {
         SpawnOptions {
             shell: self.settings.shell.clone(),
+            user: self.settings.user.clone(),
             default_term: self.settings.default_term.clone(),
             replay_buffer_bytes: self.settings.replay_buffer_bytes,
             cols,

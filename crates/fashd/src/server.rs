@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,6 +7,7 @@ use fash_proto::{
     read_frame, write_frame, ClientMessage, ProtoError, ServerMessage, PROTOCOL_VERSION,
 };
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
+use rustls::pki_types::CertificateDer;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -17,10 +19,62 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_QUEUE: usize = 64;
 const DATA_READ_CHUNK: usize = 16 * 1024;
 
+#[derive(Clone)]
+enum ManagerRouter {
+    Single(Arc<SessionManager>),
+    ByCertificate(Arc<HashMap<String, Arc<SessionManager>>>),
+}
+
+pub fn client_certificate_sha256(der: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, der)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl ManagerRouter {
+    fn for_connection(&self, connection: &Connection) -> Option<Arc<SessionManager>> {
+        match self {
+            Self::Single(manager) => Some(manager.clone()),
+            Self::ByCertificate(managers) => {
+                let identity = connection.peer_identity()?;
+                let chain = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+                let leaf = chain.first()?;
+                let fingerprint = client_certificate_sha256(leaf.as_ref());
+                managers.get(&fingerprint).cloned()
+            }
+        }
+    }
+}
+
 /// Accept QUIC connections on `endpoint` until `shutdown` is cancelled.
 pub async fn serve(
     endpoint: Endpoint,
     manager: Arc<SessionManager>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    serve_routed(endpoint, ManagerRouter::Single(manager), shutdown).await
+}
+
+/// Serve a root-owned multi-user daemon. Each mTLS leaf certificate is mapped
+/// to a separate SessionManager, keeping all session operations account-scoped.
+pub async fn serve_system(
+    endpoint: Endpoint,
+    managers: HashMap<String, Arc<SessionManager>>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    serve_routed(
+        endpoint,
+        ManagerRouter::ByCertificate(Arc::new(managers)),
+        shutdown,
+    )
+    .await
+}
+
+async fn serve_routed(
+    endpoint: Endpoint,
+    managers: ManagerRouter,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     loop {
@@ -32,7 +86,7 @@ pub async fn serve(
             },
         };
 
-        let manager = manager.clone();
+        let managers = managers.clone();
         let conn_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let connecting = match incoming.accept() {
@@ -54,7 +108,7 @@ pub async fn serve(
                     }
                 },
             };
-            if let Err(e) = handle_connection(connection, manager, conn_shutdown).await {
+            if let Err(e) = handle_connection(connection, managers, conn_shutdown).await {
                 tracing::debug!("connection ended with error: {e}");
             }
         });
@@ -167,13 +221,23 @@ async fn wait_for_peer_close(
 
 async fn handle_connection(
     connection: Connection,
-    manager: Arc<SessionManager>,
+    managers: ManagerRouter,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let remote = connection.remote_address();
     tracing::debug!(%remote, "QUIC connection established");
 
     let Some((mut ctrl_send, mut ctrl_recv)) = accept_control(&connection, &shutdown).await else {
+        return Ok(());
+    };
+    let Some(manager) = managers.for_connection(&connection) else {
+        reject_hello(
+            &connection,
+            &mut ctrl_send,
+            "client certificate is not mapped to a Unix account",
+            &shutdown,
+        )
+        .await;
         return Ok(());
     };
 
@@ -604,5 +668,18 @@ async fn run_attached(ctx: AttachedContext<'_>) {
         // Keep the connection alive briefly so the SessionExited frame and any
         // final data are delivered before teardown.
         wait_for_peer_close(&mut ctrl_rx, shutdown, Duration::from_millis(750)).await;
+    }
+}
+
+#[cfg(test)]
+mod system_tests {
+    use super::client_certificate_sha256;
+
+    #[test]
+    fn client_fingerprint_is_lowercase_sha256_hex() {
+        assert_eq!(
+            client_certificate_sha256(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

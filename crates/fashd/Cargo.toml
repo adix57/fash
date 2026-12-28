@@ -11,6 +11,8 @@ bytes.workspace = true
 clap.workspace = true
 fash-proto = { path = "../fash-proto" }
 libc.workspace = true
+nix.workspace = true
+ring.workspace = true
 portable-pty.workspace = true
 quinn.workspace = true
 rustls.workspace = true
