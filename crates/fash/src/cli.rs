@@ -10,6 +10,18 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// Enable local editing at integrated Bash and Zsh prompts (enabled by default).
+    #[arg(long, global = true, conflicts_with = "no_local_edit")]
+    pub local_edit: bool,
+
+    /// Disable local command editing for shell sessions.
+    #[arg(long, global = true)]
+    pub no_local_edit: bool,
+
+    /// Record interactive input timings and editor decisions in a new private file.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub input_log: Option<PathBuf>,
+
     /// Host profile name or raw host[:port] to use.
     #[arg(short = 'H', long = "host", global = true, value_name = "HOST")]
     pub host: Option<String>,
@@ -20,6 +32,12 @@ pub struct Cli {
     /// Host profile or raw host[:port] to attach to (shorthand for no subcommand).
     #[arg(value_name = "PROFILE_OR_HOST")]
     pub profile_or_host: Option<String>,
+}
+
+impl Cli {
+    pub fn local_edit_enabled(&self) -> bool {
+        !self.no_local_edit
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -78,6 +96,11 @@ mod tests {
 
         let cli = parse(&["fash", "new"]).unwrap();
         assert!(matches!(cli.command, Some(Command::New { name: None })));
+        assert!(cli.local_edit_enabled());
+
+        let cli = parse(&["fash", "new", "--no-local-edit"]).unwrap();
+        assert!(!cli.local_edit_enabled());
+        assert!(parse(&["fash", "new", "--local-edit", "--no-local-edit"]).is_err());
 
         let cli = parse(&["fash", "attach", "abc123"]).unwrap();
         assert!(matches!(

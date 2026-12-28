@@ -5,6 +5,8 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod emulator;
+mod input_log;
+mod local_editor;
 pub mod predict;
 mod prompt;
 pub mod term;
@@ -62,6 +64,14 @@ pub async fn run(cli: Cli) -> Result<i32> {
     if cli.command.is_some() && cli.profile_or_host.is_some() {
         bail!("pass the host with --host/-H when using a subcommand");
     }
+    if (cli.input_log.is_some() || cli.local_edit || cli.no_local_edit)
+        && matches!(
+            cli.command,
+            Some(Command::Ls | Command::Kill { .. } | Command::Config { .. })
+        )
+    {
+        bail!("input logging and local editing options require a shell session");
+    }
     let (cfg, config_dir) = load_config(&cli)?;
 
     if let Some(Command::Config { action }) = &cli.command {
@@ -99,18 +109,28 @@ pub async fn run(cli: Cli) -> Result<i32> {
         .context("connect transport setup")?;
 
     match &cli.command {
-        None => client::attach_interactive(&transport, AttachRequest::Default)
-            .await
-            .context("attach"),
+        None => client::attach_with_log(
+            &transport,
+            AttachRequest::Default,
+            cli.input_log.as_deref(),
+            cli.local_edit_enabled(),
+        )
+        .await
+        .context("attach"),
         Some(Command::New { name }) => {
             let name = match name {
                 Some(name) if !name.trim().is_empty() => name.clone(),
                 Some(_) => bail!("session name must not be empty"),
                 None => generate_session_name(),
             };
-            client::attach_interactive(&transport, AttachRequest::New(name))
-                .await
-                .context("create session")
+            client::attach_with_log(
+                &transport,
+                AttachRequest::New(name),
+                cli.input_log.as_deref(),
+                cli.local_edit_enabled(),
+            )
+            .await
+            .context("create session")
         }
         Some(Command::Ls) => {
             let sessions = transport.list_sessions().await.context("list sessions")?;
@@ -130,11 +150,14 @@ pub async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Some(Command::Attach { target }) => {
-            client::attach_interactive(&transport, AttachRequest::Target(target.clone()))
-                .await
-                .context("attach")
-        }
+        Some(Command::Attach { target }) => client::attach_with_log(
+            &transport,
+            AttachRequest::Target(target.clone()),
+            cli.input_log.as_deref(),
+            cli.local_edit_enabled(),
+        )
+        .await
+        .context("attach"),
         Some(Command::Kill { target }) => {
             transport
                 .kill_session(target)

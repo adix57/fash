@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,12 +16,16 @@ use tokio::task::JoinHandle;
 
 use crate::cache::{self, CachedScreen, ScreenCache};
 use crate::config::Target;
+use crate::input_log::{InputLog, Key, KeyDecoder, LogFile};
 use crate::term::{self, DetachMachine, RawModeGuard};
 use crate::tickets::PersistentTicketStore;
 use crate::writer::{plan_replay, ReplayPlan, ScreenWriter};
 
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const MAX_IDLE: Duration = Duration::from_secs(30);
+/// Bound the initial wait for a shell, including retries. An established
+/// session can still reconnect indefinitely.
+const INITIAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a piped/non-TTY session may stay quiet after stdin EOF before the
 /// client detaches. Activity (including live output) refreshes this deadline.
 const EOF_IDLE_GRACE: Duration = Duration::from_millis(500);
@@ -467,10 +472,17 @@ pub enum AttachRequest {
     Target(String),
 }
 
+struct InputBatch {
+    id: u64,
+    read_at: Instant,
+    keys: Vec<Key>,
+    bytes: Vec<u8>,
+}
+
 struct LiveHandles {
     connection: Connection,
     control_tx: mpsc::UnboundedSender<ClientMessage>,
-    data_tx: mpsc::UnboundedSender<Vec<u8>>,
+    data_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
     server_rx: mpsc::Receiver<ServerMessage>,
     output_rx: mpsc::Receiver<Vec<u8>>,
     output_reader: JoinHandle<()>,
@@ -499,7 +511,7 @@ impl Drop for LiveHandles {
     }
 }
 
-fn spawn_live_session(session: AttachedSession) -> LiveHandles {
+fn spawn_live_session(session: AttachedSession, log: InputLog) -> LiveHandles {
     let AttachedSession {
         connection,
         control_send,
@@ -510,12 +522,14 @@ fn spawn_live_session(session: AttachedSession) -> LiveHandles {
     } = session;
 
     let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(128);
+    let output_log = log.clone();
     let output_reader = tokio::spawn(async move {
         let mut recv = data_recv;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match recv.read(&mut buf).await {
                 Ok(Some(n)) if n > 0 => {
+                    output_log.event(format_args!("event=network_read bytes={n}"));
                     if output_tx.send(buf[..n].to_vec()).await.is_err() {
                         break;
                     }
@@ -539,16 +553,20 @@ fn spawn_live_session(session: AttachedSession) -> LiveHandles {
         }
     });
 
-    let (data_tx, mut data_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (data_tx, mut data_out_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
     let data_writer = tokio::spawn(async move {
         let mut send = data_send;
-        while let Some(chunk) = data_out_rx.recv().await {
-            if send.write_all(&chunk).await.is_err() {
+        while let Some((id, chunk)) = data_out_rx.recv().await {
+            let start = Instant::now();
+            if send.write_all(&chunk).await.is_err() || send.flush().await.is_err() {
+                log.event(format_args!("event=send_failed id={id}"));
                 break;
             }
-            if send.flush().await.is_err() {
-                break;
-            }
+            log.event(format_args!(
+                "event=network_write id={id} bytes={} write_us={}",
+                chunk.len(),
+                start.elapsed().as_micros()
+            ));
         }
     });
 
@@ -822,29 +840,79 @@ fn apply_reconnect_replay<W: Write>(
 /// Returns the local exit code: 0 on detach or clean exit, or the remote
 /// session's exit code when the child process exits.
 pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -> Result<i32> {
+    attach_with_log(transport, request, None, false).await
+}
+
+pub(crate) async fn attach_with_log(
+    transport: &Transport,
+    request: AttachRequest,
+    path: Option<&Path>,
+    local_edit: bool,
+) -> Result<i32> {
+    let file = path
+        .map(LogFile::create)
+        .transpose()
+        .context("create input log")?;
+    let log = file
+        .as_ref()
+        .map_or_else(InputLog::default, |file| file.log());
+    let result = run_session(transport, request, log, local_edit).await;
+    if let Some(file) = file {
+        file.finish().context("finish input log")?;
+    }
+    result
+}
+
+async fn run_session(
+    transport: &Transport,
+    request: AttachRequest,
+    log: InputLog,
+    local_edit: bool,
+) -> Result<i32> {
     let detach_key = transport.target().detach_key;
     let raw_guard = RawModeGuard::enter()?;
     let interactive = raw_guard.is_active();
     let (mut cols, mut rows) = term::terminal_size();
 
-    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
+    log.event(format_args!(
+        "event=terminal interactive={interactive} cols={cols} rows={rows}"
+    ));
+    let (input_tx, mut input_rx) = mpsc::channel::<InputBatch>(64);
+    let input_log = log.clone();
     let stdin_task = tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
         let mut buf = vec![0u8; 16 * 1024];
+        let mut id = 0;
+        let mut decoder = KeyDecoder::default();
         loop {
             match stdin.read(&mut buf).await {
-                Ok(0) => {
-                    let _ = input_tx.send(Vec::new()).await;
+                Ok(0) | Err(_) => {
+                    let _ = input_tx
+                        .send(InputBatch {
+                            id: 0,
+                            read_at: Instant::now(),
+                            keys: Vec::new(),
+                            bytes: Vec::new(),
+                        })
+                        .await;
                     break;
                 }
                 Ok(n) => {
-                    if input_tx.send(buf[..n].to_vec()).await.is_err() {
+                    id += 1;
+                    let read_at = Instant::now();
+                    input_log.stdin(id, &buf[..n]);
+                    if input_tx
+                        .send(InputBatch {
+                            id,
+                            read_at,
+                            keys: decoder.read(&input_log, id, read_at, &buf[..n]),
+                            bytes: buf[..n].to_vec(),
+                        })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
-                }
-                Err(_) => {
-                    let _ = input_tx.send(Vec::new()).await;
-                    break;
                 }
             }
         }
@@ -853,6 +921,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
 
     let stdout = crate::writer::terminal_stdout().context("open terminal output")?;
     let mut writer = ScreenWriter::new(stdout, cols, rows, interactive);
+    writer.set_input_log(log.clone());
     let target_fp = cache::target_fingerprint(transport.target());
     let screen_cache = ScreenCache::new(transport.target().screens_dir.clone());
     let cache_ctx = CacheContext {
@@ -866,6 +935,10 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
     } else {
         None
     };
+    log.event(format_args!(
+        "event=cache_preload hit={}",
+        preloaded.is_some()
+    ));
     if let Some(cached) = &preloaded {
         if let Err(e) = writer.show_cached(&cached.screen_ansi) {
             tracing::debug!("failed to display cached screen: {e}");
@@ -875,6 +948,10 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
 
     let mut sigwinch = term::window_change_signal().ok();
     let mut machine = DetachMachine::new(detach_key);
+    if interactive && local_edit {
+        machine.enable_draft();
+        writer.enable_local_editor();
+    }
     let mut pending_data: Vec<Vec<u8>> = Vec::new();
     let mut pending_urgent: Vec<SignalKind> = Vec::new();
     let mut current_session_id: Option<String> = None;
@@ -884,6 +961,8 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
     let mut cache_dirty = false;
     let mut cache_deadline: Option<Instant> = None;
     let mut delay = Duration::from_millis(250);
+    let mut initial_deadline = interactive.then(|| Instant::now() + INITIAL_ATTACH_TIMEOUT);
+    let mut status_deadline = (interactive && preloaded.is_none()).then(|| Instant::now() + delay);
 
     'outer: loop {
         let (attached, resize_after_attach) = loop {
@@ -917,20 +996,49 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                     },
                 }
             };
+            log.event(format_args!(
+                "event=connecting reconnect={}",
+                current_session_id.is_some()
+            ));
             tokio::pin!(attempt);
 
             let attempt_result = loop {
                 tokio::select! {
                     result = &mut attempt => break result,
+                    _ = wait_deadline(status_deadline) => {
+                        // A full initial replay clears this temporary line. Never
+                        // draw over a cached screen or an established session.
+                        eprint!("fash: connecting (Ctrl-C to cancel)\r\n");
+                        status_deadline = None;
+                    }
+                    _ = wait_deadline(initial_deadline) => {
+                        log.event(format_args!("event=attach_timeout"));
+                        bail!("initial connection timed out after 10 seconds. Check the host profile and whether fashd is reachable");
+                    }
                     maybe_input = input_rx.recv(), if !input_eof => {
+                        let bytes = maybe_input.map(|InputBatch { id, bytes, keys, .. }| {
+                            for key in keys {
+                                key.record(&log, Instant::now(), "key_action", "connecting", 0);
+                            }
+                            log.event(format_args!("event=queued id={id} reason=connecting"));
+                            bytes
+                        });
                         match queue_disconnected_input(
-                            maybe_input,
+                            bytes,
                             &mut machine,
                             &mut pending_data,
                             &mut pending_urgent,
                         ) {
-                            QueueOutcome::Continue => {}
-                            QueueOutcome::Detach => return Ok(0),
+                            QueueOutcome::Continue => {
+                                if initial_deadline.is_some() && pending_urgent.contains(&SignalKind::Interrupt) {
+                                    log.event(format_args!("event=attach_cancelled"));
+                                    return Ok(130);
+                                }
+                            }
+                            QueueOutcome::Detach => {
+                                log.event(format_args!("event=detach"));
+                                return Ok(0);
+                            }
                             QueueOutcome::Eof => {
                                 if interactive {
                                     return Ok(0);
@@ -965,15 +1073,34 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                     loop {
                         tokio::select! {
                             _ = tokio::time::sleep_until(deadline) => break,
+                            _ = wait_deadline(initial_deadline) => {
+                                log.event(format_args!("event=attach_timeout"));
+                                bail!("initial connection timed out after 10 seconds. Check the host profile and whether fashd is reachable");
+                            }
                             maybe_input = input_rx.recv(), if !input_eof => {
+                                let bytes = maybe_input.map(|InputBatch { id, bytes, keys, .. }| {
+                                    for key in keys {
+                                        key.record(&log, Instant::now(), "key_action", "retry", 0);
+                                    }
+                                    log.event(format_args!("event=queued id={id} reason=retry"));
+                                    bytes
+                                });
                                 match queue_disconnected_input(
-                                    maybe_input,
+                                    bytes,
                                     &mut machine,
                                     &mut pending_data,
                                     &mut pending_urgent,
                                 ) {
-                                    QueueOutcome::Continue => {}
-                                    QueueOutcome::Detach => return Ok(0),
+                                    QueueOutcome::Continue => {
+                                        if initial_deadline.is_some() && pending_urgent.contains(&SignalKind::Interrupt) {
+                                            log.event(format_args!("event=attach_cancelled"));
+                                            return Ok(130);
+                                        }
+                                    }
+                                    QueueOutcome::Detach => {
+                                        log.event(format_args!("event=detach"));
+                                        return Ok(0);
+                                    }
                                     QueueOutcome::Eof => {
                                         if interactive {
                                             return Ok(0);
@@ -997,6 +1124,8 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
             }
         };
         delay = Duration::from_millis(250);
+        initial_deadline = None;
+        status_deadline = None;
 
         let session_id = attached.session_id.clone();
         let replay_len = attached.replay_bytes.len();
@@ -1059,10 +1188,15 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
             "attached"
         );
 
-        let mut live = spawn_live_session(attached);
+        log.event(format_args!(
+            "event=attached replay_bytes={replay_len} queued_batches={} rtt_us={}",
+            pending_data.len(),
+            attached.connection.rtt().as_micros()
+        ));
+        let mut live = spawn_live_session(attached, log.clone());
         let had_pending_input = !pending_data.is_empty();
         for data in pending_data.drain(..) {
-            let _ = live.data_tx.send(data);
+            let _ = live.data_tx.send((0, data));
         }
         for kind in pending_urgent.drain(..) {
             let _ = live.control_tx.send(ClientMessage::UrgentSignal(kind));
@@ -1102,6 +1236,10 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                             live.close(b"write error");
                             return Err(e);
                         }
+                        let outbound = writer.take_outbound();
+                        if !outbound.is_empty() {
+                            let _ = data_tx.send((0, outbound));
+                        }
                         consumed_offset =
                             consumed_offset.saturating_add(chunk.len() as u64);
                         if eof_idle_deadline.is_some() {
@@ -1128,7 +1266,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                 },
                 _ = &mut closed => break LiveEnd::Lost,
                 maybe_input = input_rx.recv(), if !input_eof => match maybe_input {
-                    Some(bytes) if bytes.is_empty() => {
+                    Some(InputBatch { id, bytes, .. }) if bytes.is_empty() => {
                         let now = Instant::now();
                         writer.set_network_rtt(connection.rtt());
                         let mut data = Vec::new();
@@ -1141,7 +1279,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                                 live.close(b"write error");
                                 return Err(e);
                             }
-                            let _ = data_tx.send(data);
+                            let _ = data_tx.send((id, data));
                             writer.sent(now);
                         } else if interactive {
                             if let Err(e) = writer
@@ -1160,12 +1298,21 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                         input_eof = true;
                         eof_idle_deadline = Some(now + EOF_IDLE_GRACE);
                     }
-                    Some(bytes) => {
+                    Some(InputBatch { id, read_at, bytes, keys }) => {
                         let mut data = Vec::new();
                         let mut urgent = Vec::new();
                         let detach = machine.process(&bytes, &mut data, &mut urgent);
+                        if machine.take_draft_request() {
+                            writer.begin_draft()?;
+                        }
+                        if writer.editing_locally() && urgent.contains(&SignalKind::Interrupt) {
+                            writer.cancel_draft()?;
+                            urgent.retain(|&kind| kind != SignalKind::Interrupt);
+                        }
                         let now = Instant::now();
-                        writer.set_network_rtt(connection.rtt());
+                        let rtt = connection.rtt();
+                        log.event(format_args!("event=dispatch id={id} queue_us={} rtt_us={} bytes={} urgent={} detach={detach}", now.duration_since(read_at).as_micros(), rtt.as_micros(), data.len(), urgent.len()));
+                        writer.set_network_rtt(rtt);
                         if !urgent.is_empty() || detach {
                             if let Err(e) = writer
                                 .interrupt_prediction()
@@ -1174,20 +1321,23 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                                 live.close(b"write error");
                                 return Err(e);
                             }
-                            for kind in urgent {
+                            for &kind in &urgent {
                                 let _ = control_tx.send(ClientMessage::UrgentSignal(kind));
                             }
                         }
                         if !data.is_empty() {
-                            if let Err(e) = writer
-                                .local_input(&data, now)
-                                .context("update terminal prediction")
-                            {
-                                live.close(b"write error");
-                                return Err(e);
+                            let data = writer.edit_input(data, now, keys).context("update terminal input")?;
+                            let elapsed_us = read_at.elapsed().as_micros();
+                            let sent = !data.is_empty() && data_tx.send((id, data)).is_ok();
+                            log.event(format_args!("event=rendered id={id} elapsed_us={elapsed_us} queued={sent}"));
+                            if sent {
+                                writer.sent(now);
                             }
-                            let _ = data_tx.send(data);
-                            writer.sent(now);
+                        } else {
+                            let action = if detach { "detach" } else if !urgent.is_empty() { "signal" } else { "prefix" };
+                            for key in keys {
+                                key.record(&log, Instant::now(), "key_action", action, 0);
+                            }
                         }
                         if detach {
                             let _ = control_tx.send(ClientMessage::Detach);
@@ -1218,6 +1368,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                 },
                 _ = wait_deadline(cache_deadline) => {
                     if interactive && cache_dirty {
+                        let start = Instant::now();
                         cache_ctx.save(
                             &session_id,
                             cols,
@@ -1225,6 +1376,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                             consumed_offset,
                             &writer,
                         );
+                        log.event(format_args!("event=cache_save elapsed_us={}", start.elapsed().as_micros()));
                     }
                     cache_dirty = false;
                     cache_deadline = None;
@@ -1253,6 +1405,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
 
         match end {
             LiveEnd::Detached => {
+                log.event(format_args!("event=detach"));
                 live.close(b"detached");
                 drop(live);
                 writer.finish().context("finish terminal state")?;
@@ -1293,6 +1446,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                 return Ok(0);
             }
             LiveEnd::Exited(code) => {
+                log.event(format_args!("event=exit"));
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
                 while let Ok(Some(chunk)) =
                     tokio::time::timeout_at(deadline, live.output_rx.recv()).await
@@ -1312,6 +1466,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                 return Ok(code);
             }
             LiveEnd::Lost => {
+                log.event(format_args!("event=disconnect"));
                 live.close(b"reconnect");
                 drop(live);
                 writer

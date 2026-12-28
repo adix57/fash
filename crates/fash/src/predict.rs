@@ -289,6 +289,20 @@ impl Predictor {
         (cells, cursor)
     }
 
+    pub(crate) fn status(&self) -> &'static str {
+        if self.held {
+            "held"
+        } else if !self.accept_input {
+            "waiting_output"
+        } else if !self.showing {
+            "below_rtt_threshold"
+        } else if !self.trusted {
+            "waiting_first_echo"
+        } else {
+            "trusted"
+        }
+    }
+
     pub fn srtt(&self) -> Option<Duration> {
         self.srtt
     }

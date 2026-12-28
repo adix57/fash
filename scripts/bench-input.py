@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MARKER = b"\x1b]777;fash;prompt\x07"
+MARKER = b"\x1b]777;fash;local\x07"
 
 
 def port():
@@ -241,6 +241,8 @@ prewarm_count = 1
                            "-o", f"UserKnownHostsFile={tmp}/known_hosts", "-o", "StrictHostKeyChecking=yes",
                            "-i", str(tmp / "client"), "-p", str(ssh_port), "127.0.0.1", remote]
                     fash = [str(binaries / "fash"), "--config", str(tmp / "config.toml"), "new", "bench"]
+                    if args.no_local_edit:
+                        fash.append("--no-local-edit")
                     for rtt in args.rtt:
                         proxy.rtt = rtt
                         for name, cmd in (("local", local), ("ssh", ssh), ("fash", fash)):
@@ -264,6 +266,7 @@ prewarm_count = 1
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", choices=["debug", "release"], default="release")
+    parser.add_argument("--no-local-edit", action="store_true", help="benchmark without the default local editor")
     parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--rtt", type=int, nargs="+", default=[40, 100, 200])
     args = parser.parse_args()

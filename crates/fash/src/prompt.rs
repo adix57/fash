@@ -17,24 +17,49 @@ pub(crate) struct Prompt {
     confirmed: Line,
     pending: VecDeque<Line>,
     submitted: bool,
+    awaiting_echo: bool,
     arrow: Vec<u8>,
     deadline: Option<Instant>,
 }
 
 impl Prompt {
-    pub fn start(terminal: &ShadowTerminal) -> Option<Self> {
-        let origin = terminal.visible_cursor()?;
-        if !terminal.can_predict() || !Self::blank_tail(terminal, origin, 0) {
-            return None;
+    pub fn start(terminal: &ShadowTerminal) -> Result<Self, &'static str> {
+        let origin = terminal.visible_cursor().ok_or("cursor_hidden")?;
+        if !terminal.can_predict() {
+            return Err("terminal_mode");
         }
-        Some(Self {
+        if !Self::blank_tail(terminal, origin, 0) {
+            return Err("nonblank_tail");
+        }
+        Ok(Self {
             origin,
             confirmed: Line::default(),
             pending: VecDeque::new(),
             submitted: false,
+            awaiting_echo: false,
             arrow: Vec::new(),
             deadline: None,
         })
+    }
+
+    /// Input typed while a command was running may have been consumed by
+    /// that command. Keep it hidden until the shell confirms an edit.
+    pub fn resume(&mut self, data: &[u8], cols: usize, now: Instant) -> Result<(), &'static str> {
+        self.input(data, cols, now)?;
+        self.awaiting_echo = !self.pending.is_empty();
+        Ok(())
+    }
+
+    pub fn awaiting_echo(&self) -> bool {
+        self.awaiting_echo
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn submitted(&self) -> bool {
+        self.submitted
     }
 
     fn blank_tail(terminal: &ShadowTerminal, origin: CursorSnapshot, len: usize) -> bool {
@@ -49,6 +74,9 @@ impl Prompt {
     /// Include cells deleted since the last confirmation, even when the old
     /// suffix contains spaces. These cells need a temporary blank overlay.
     pub fn overlay(&self) -> Option<(&[u8], usize, usize)> {
+        if self.awaiting_echo {
+            return None;
+        }
         let line = self.pending.back()?;
         Some((&line.text, self.origin.col + line.cursor, self.width()))
     }
@@ -62,19 +90,29 @@ impl Prompt {
             .unwrap_or_default()
     }
 
+    pub fn stats(&self) -> (usize, usize, usize) {
+        (
+            self.current().text.len(),
+            self.current().cursor,
+            self.pending.len(),
+        )
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
 
-    /// Return false on an unsupported edit. The original bytes are forwarded
-    /// by the client even when local editing is abandoned.
-    pub fn input(&mut self, data: &[u8], cols: usize, now: Instant) -> bool {
-        if self.submitted || data.len() > 64 {
-            return false;
+    /// Report why local editing stopped. The client still forwards the keys.
+    pub fn input(&mut self, data: &[u8], cols: usize, now: Instant) -> Result<(), &'static str> {
+        if self.submitted {
+            return Err("after_enter");
+        }
+        if data.len() > 64 {
+            return Err("large_batch");
         }
         for (index, &byte) in data.iter().enumerate() {
             if self.pending.len() >= 256 {
-                return false;
+                return Err("pending_limit");
             }
             let mut line = self.current().clone();
             if !self.arrow.is_empty() || byte == 0x1b {
@@ -83,14 +121,18 @@ impl Prompt {
                     b"\x1b" | b"\x1b[" | b"\x1bO" => continue,
                     b"\x1b[D" | b"\x1bOD" if line.cursor > 0 => line.cursor -= 1,
                     b"\x1b[C" | b"\x1bOC" if line.cursor < line.text.len() => line.cursor += 1,
-                    _ => return false,
+                    _ => return Err("unsupported_escape"),
                 }
                 self.arrow.clear();
             } else {
                 match byte {
                     b'\r' | b'\n' => {
                         self.submitted = true;
-                        return index + 1 == data.len();
+                        return if index + 1 == data.len() {
+                            Ok(())
+                        } else {
+                            Err("input_after_enter")
+                        };
                     }
                     0x08 | 0x7f if line.cursor > 0 => {
                         line.cursor -= 1;
@@ -100,13 +142,17 @@ impl Prompt {
                         line.text.insert(line.cursor, byte);
                         line.cursor += 1;
                     }
-                    _ => return false,
+                    // Holding Backspace past the beginning is a no-op in
+                    // Readline and ZLE. Keep the prompt armed for the next key.
+                    0x08 | 0x7f => continue,
+                    b' '..=b'~' => return Err("right_margin"),
+                    _ => return Err("unsupported_input"),
                 }
             }
             self.pending.push_back(line);
             self.deadline = Some(now + Duration::from_secs(2));
         }
-        true
+        Ok(())
     }
 
     fn matches(&self, terminal: &ShadowTerminal, cursor: CursorSnapshot, line: &Line) -> bool {
@@ -119,18 +165,18 @@ impl Prompt {
 
     /// Shells can coalesce multiple edits into a single redraw. Confirm the
     /// latest matching state and keep any later edits visible.
-    pub fn reconcile(&mut self, terminal: &ShadowTerminal) -> bool {
-        let Some(cursor) = terminal.visible_cursor() else {
-            return false;
-        };
+    pub fn reconcile(&mut self, terminal: &ShadowTerminal) -> Result<(), &'static str> {
+        let cursor = terminal.visible_cursor().ok_or("cursor_hidden")?;
         if !terminal.is_grounded() {
             // No overlay is emitted inside an escape sequence. Check the
             // resulting screen once the sequence has finished.
-            return true;
+            return Ok(());
         }
-        if !terminal.can_predict() || cursor.row != self.origin.row || cursor.col < self.origin.col
-        {
-            return false;
+        if !terminal.can_predict() {
+            return Err("terminal_mode");
+        }
+        if cursor.row != self.origin.row || cursor.col < self.origin.col {
+            return Err("cursor_moved");
         }
         if let Some(index) = self
             .pending
@@ -138,24 +184,27 @@ impl Prompt {
             .rposition(|line| self.matches(terminal, cursor, line))
         {
             self.confirmed = self.pending.drain(..=index).next_back().unwrap();
+            if !self.confirmed.text.is_empty() {
+                self.awaiting_echo = false;
+            }
             if self.pending.is_empty() {
                 self.deadline = None;
             }
-            return true;
+            return Ok(());
         }
         if self.matches(terminal, cursor, &self.confirmed) {
-            return true;
+            return Ok(());
         }
         // An insertion/deletion may be split across reads. Allow intermediate
         // states only inside the edited region and with expected characters.
         let width = self.width();
-        if self.pending.is_empty()
-            || cursor.col > self.origin.col + width
-            || !Self::blank_tail(terminal, self.origin, width)
-        {
-            return false;
+        if self.pending.is_empty() {
+            return Err("unexpected_redraw");
         }
-        (0..width).all(|i| {
+        if cursor.col > self.origin.col + width || !Self::blank_tail(terminal, self.origin, width) {
+            return Err("outside_edit_region");
+        }
+        let consistent = (0..width).all(|i| {
             let ch = terminal.live_char(cursor.row, self.origin.col + i);
             ch == Some(' ')
                 || self
@@ -163,6 +212,7 @@ impl Prompt {
                     .iter()
                     .chain([&self.confirmed])
                     .any(|line| line.text.get(i).map(|&b| b as char) == ch)
-        })
+        });
+        consistent.then_some(()).ok_or("echo_mismatch")
     }
 }

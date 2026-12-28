@@ -105,9 +105,11 @@ enum StreamState {
     SosPmApcString,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PromptSignal {
     Start,
+    LocalStart,
+    Ready { cursor: usize, text: Vec<u8> },
     Finish,
 }
 
@@ -115,7 +117,6 @@ pub(crate) enum PromptSignal {
 struct AnsiStream {
     osc: Option<String>,
     signal: Option<PromptSignal>,
-    prompt_suffix: usize,
     state: StreamState,
     utf8_remaining: u8,
 }
@@ -125,7 +126,6 @@ impl Default for AnsiStream {
         Self {
             osc: None,
             signal: None,
-            prompt_suffix: 0,
             state: StreamState::Ground,
             utf8_remaining: 0,
         }
@@ -137,8 +137,8 @@ impl AnsiStream {
         self.state == StreamState::Ground && self.utf8_remaining == 0
     }
 
-    fn advance(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
+    fn advance(&mut self, bytes: &[u8], stop_at_prompt: bool) -> usize {
+        for (index, &byte) in bytes.iter().enumerate() {
             if self.state == StreamState::Ground && self.utf8_remaining > 0 {
                 if (0x80..=0xbf).contains(&byte) {
                     self.utf8_remaining -= 1;
@@ -148,17 +148,12 @@ impl AnsiStream {
                 // it; restart at ground with this byte for tracking purposes.
                 self.utf8_remaining = 0;
             }
-            // ZLE enables bracketed paste immediately after its line-init hook.
-            // Anything else after the marker may have moved the editing cursor.
-            if self.signal == Some(PromptSignal::Start) {
-                if b"\x1b[?2004h".get(self.prompt_suffix) == Some(&byte) {
-                    self.prompt_suffix += 1;
-                } else {
-                    self.signal = None;
-                }
-            }
             self.step(byte);
+            if stop_at_prompt && self.signal.is_some() {
+                return index + 1;
+            }
         }
+        bytes.len()
     }
 
     fn step(&mut self, byte: u8) {
@@ -261,9 +256,23 @@ impl AnsiStream {
             },
             OscString => match byte {
                 0x07 => {
-                    self.prompt_suffix = 0;
                     match self.osc.take().as_deref() {
                         Some("777;fash;prompt") => self.signal = Some(PromptSignal::Start),
+                        Some("777;fash;local") => self.signal = Some(PromptSignal::LocalStart),
+                        Some(value) if value.starts_with("777;fash;line;") => {
+                            if let Some((cursor, text)) = value[14..].split_once(';') {
+                                if let Ok(cursor) = cursor.parse::<usize>() {
+                                    if cursor <= text.len()
+                                        && text.bytes().all(|b| matches!(b, b' '..=b'~'))
+                                    {
+                                        self.signal = Some(PromptSignal::Ready {
+                                            cursor,
+                                            text: text.as_bytes().to_vec(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         Some("777;fash;finish") => self.signal = Some(PromptSignal::Finish),
                         _ => {}
                     }
@@ -273,7 +282,10 @@ impl AnsiStream {
                 0x1b => self.state = Escape,
                 _ => {
                     if let Some(osc) = &mut self.osc {
-                        if osc.len() < 16 && byte.is_ascii() {
+                        if byte.is_ascii()
+                            && (osc.len() < 16
+                                || (osc.starts_with("777;fash;line;") && osc.len() < 4112))
+                        {
                             osc.push(byte as char);
                         } else {
                             self.osc = None;
@@ -327,15 +339,19 @@ impl ShadowTerminal {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.flush_expired_sync();
-        self.stream.advance(bytes);
+        self.stream.advance(bytes, false);
+        self.stream.signal = None;
         self.parser.advance(&mut self.term, bytes);
     }
 
-    pub(crate) fn take_prompt_signal(&mut self) -> Option<PromptSignal> {
-        if self.is_grounded() {
-            return self.stream.signal.take();
-        }
-        None
+    /// Stop at the marker so the caller can capture the prompt origin before
+    /// processing echoes that arrived in the same network read.
+    pub(crate) fn feed_live(&mut self, bytes: &[u8]) -> (usize, Option<PromptSignal>) {
+        self.flush_expired_sync();
+        let consumed = self.stream.advance(bytes, true);
+        self.parser.advance(&mut self.term, &bytes[..consumed]);
+        let signal = self.stream.signal.take().filter(|_| self.is_grounded());
+        (consumed, signal)
     }
 
     pub(crate) fn discard_prompt_signal(&mut self) {

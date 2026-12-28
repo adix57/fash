@@ -186,6 +186,28 @@ taken on the alternate screen, while scrolled into history, mid-escape
 sequence, or during a synchronized update. Non-TTY output never uses snapshots
 or prediction and is passed through verbatim.
 
+### Local command editor
+
+Local editing is enabled by default for interactive shell sessions. After
+installing the current Bash or Zsh script below, the client edits printable
+ASCII locally at live prompts and sends the line on Enter. It opens the next
+draft on the following row immediately.
+Text entered before output starts is carried into the next prompt. Once
+remote output starts, input goes directly to the PTY so password prompts and
+interactive programs continue to receive keystrokes normally. Backspace,
+arrows, Alt-B, Alt-F, Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-W and Ctrl-K work locally.
+Long commands can wrap. Ctrl-C clears the draft. Shell completion and history
+still require a round trip. Use `--no-local-edit` to disable local editing.
+The integration reserves the `ESC [ 99 ~` binding to return the line and
+cursor after these actions. The callback accepts printable ASCII up to
+4096 bytes. Other input can fall back to the shell.
+
+Press Ctrl-] then `e` to open a visible draft before the next prompt.
+The draft stays local until a live prompt arrives and you press Enter.
+Ordinary input at an unmarked password prompt or running program goes
+directly to the PTY. A disconnect preserves an unsent draft in memory.
+A new live prompt and another Enter are required to submit it.
+
 ### Instant command editing
 
 To enable first-key prediction, copy the matching script from `scripts/` to
@@ -207,7 +229,8 @@ shows printable ASCII, Backspace, left/right arrows and mid-line insertion
 immediately on a single line. Each key still goes straight to the remote shell.
 Enter ends editing locally, and the next live prompt enables it again.
 
-The scripts emit short terminal markers and send no command contents. Bash
+The scripts emit short prompt markers. In local editing mode, the shell
+returns the editable command and cursor after a completion or history request. Bash
 uses the primary prompt and Zsh uses line-editor hooks. If a prompt theme
 replaces Bash's `PS1` after startup, it must preserve the marker. Completion,
 history, bracketed paste, Unicode, line wrapping, custom bindings and
@@ -357,7 +380,8 @@ Zsh, OpenSSH client and server, util-linux `script`, and OpenSSL. It uses
 temporary keys and loopback-only servers to compare local shells, SSH and
 `fash` with simulated 40, 100 and 200 ms round trips and jitter. It reports
 the 95th percentile from key input to the first terminal output bytes for
-each edit at a live prompt. Use `--rounds 10` to shorten the run.
+each edit at a live prompt. Local editing is enabled by default; use
+`--no-local-edit` for the baseline and `--rounds 10` to shorten the run.
 
 ```bash
 scripts/bench.sh
@@ -377,6 +401,48 @@ fresh certificates in a temp directory (isolating TLS tickets via
 - output throughput for `seq 1 N` over a single attached session PTY.
 
 ## Troubleshooting
+
+### Trace input lag
+
+Run the client with a new log path on the **local machine**. With one
+configured host, `fash` selects it automatically. For multiple hosts,
+use `-H` with a profile from `fash config check`.
+
+```bash
+fash --input-log "$HOME/fash-input-$(date +%s).log"
+```
+
+If the first connection is still pending, Ctrl-C cancels it. The client
+reports a timeout after 10 seconds. Once attached, reproduce the pause by
+typing a long command, holding Backspace, then typing
+again. Detach with Ctrl-] followed by d to finish the log. The client creates
+a private file (mode `0600`) and refuses to overwrite an existing file.
+The log contains timings, counts and editor decisions. It excludes typed
+characters, command contents, screen output and session identifiers.
+
+- `t_us` is monotonic elapsed time in microseconds. `key_read` marks when
+  the client received a key from stdin. Use `id` and `offset` together to
+  identify it. Keys in one read share a timestamp. Printable input is
+  labeled `text`. Common navigation and control keys have names.
+- `key_action` reports the key's effect and `elapsed_us` since the read.
+  `local_write` and `delayed_write` identify the completed terminal write.
+  `waiting_prompt`, `waiting_echo` and `remote_only` indicate that the key
+  has no confirmed local display update. The `frame` number links the event
+  to the terminal update. Several keys can share one write.
+- `key_echo` records a matching remote editor state. One redraw can confirm
+  several edits. `key_effect` with `prompt_return` reports the next prompt
+  after Enter. These timings measure client observations. The client cannot
+  see hardware keypress times, physical screen refreshes or command execution.
+- `dispatch` reports time waiting for the client event loop. `frame` reports
+  the editor mode, pending edits, painted cells and terminal write duration.
+  A zero-byte input frame means the client made no visible change.
+- `editing_stopped` gives the reason for falling back to remote echo.
+  `rendered` measures time from the stdin read through the terminal write.
+  `network_write` means QUIC accepted the bytes locally. Incoming output
+  is logged separately because the shell can combine several echoes.
+- `cache_save`, `resize` and `disconnect` help correlate pauses with other
+  client work. The final `dropped` count shows whether the background log
+  queue overflowed.
 
 - **`insecure permissions 0644 on ...`** — `chmod 600` the config file and every
   private key (`chmod 700` the containing directory).

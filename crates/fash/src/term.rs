@@ -69,6 +69,8 @@ pub fn window_change_signal() -> std::io::Result<tokio::signal::unix::Signal> {
 pub struct DetachMachine {
     detach_key: u8,
     pending: bool,
+    allow_draft: bool,
+    draft_requested: bool,
 }
 
 impl DetachMachine {
@@ -76,7 +78,17 @@ impl DetachMachine {
         Self {
             detach_key,
             pending: false,
+            allow_draft: false,
+            draft_requested: false,
         }
+    }
+
+    pub(crate) fn enable_draft(&mut self) {
+        self.allow_draft = true;
+    }
+
+    pub(crate) fn take_draft_request(&mut self) -> bool {
+        std::mem::take(&mut self.draft_requested)
     }
 
     pub fn is_pending(&self) -> bool {
@@ -95,6 +107,10 @@ impl DetachMachine {
         for &byte in input {
             if self.pending {
                 self.pending = false;
+                if self.allow_draft && byte == b'e' {
+                    self.draft_requested = true;
+                    continue;
+                }
                 if byte == b'd' {
                     return true;
                 } else if byte == self.detach_key {
