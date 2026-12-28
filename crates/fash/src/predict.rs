@@ -1,19 +1,22 @@
 //! Conservative local-echo prediction.
 //!
 //! The predictor only paints characters after the remote side has proven it
-//! echoes ordinary typed input for the current run, only on a slow enough link
+//! echoes ordinary typed input for the current run, only on links slow enough
 //! to benefit, and only on the normal bottom screen with a visible cursor.
-//! Anything unusual (Enter, control keys, escape sequences, non-ASCII input,
-//! alternate screen, hidden cursor, mismatched echo or expiry) withdraws the
-//! prediction and clears trust.
+//! Anything unusual (control keys, paste, non-ASCII input, alternate screen,
+//! hidden cursor, mismatched echo or expiry) withdraws the prediction and
+//! clears trust. Enter holds already-painted predictions until their echo
+//! arrives so the line never visibly shrinks and regrows while submitting.
 
 use std::time::{Duration, Instant};
 
 use crate::emulator::{CursorSnapshot, ShadowTerminal};
 
-const SHOW_ABOVE: Duration = Duration::from_millis(30);
-const HIDE_BELOW: Duration = Duration::from_millis(15);
-const ECHO_SLACK: Duration = Duration::from_millis(150);
+const SHOW_ABOVE: Duration = Duration::from_millis(12);
+const HIDE_BELOW: Duration = Duration::from_millis(6);
+const ECHO_SLACK: Duration = Duration::from_millis(600);
+const MAX_RTT_FOR_DEADLINE: Duration = Duration::from_millis(500);
+const DEADLINE_RTT_FACTOR: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Prediction {
@@ -24,21 +27,64 @@ struct Prediction {
     at: Instant,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Predictor {
     pending: Vec<Prediction>,
     run: u64,
     trusted: bool,
     srtt: Option<Duration>,
-    awaiting_since: Option<Instant>,
+    network_rtt: Option<Duration>,
     showing: bool,
-    awaiting_redraw: bool,
+    awaiting_since: Option<Instant>,
+    /// Typed input is accepted for prediction only after the previous
+    /// authoritative output has settled. Enter/control input clears this
+    /// until output arrives.
+    accept_input: bool,
+    /// Pending predictions belong to a submitted line and stay visible until
+    /// their authoritative echo arrives, but new input is never predicted.
+    held: bool,
+}
+
+impl Default for Predictor {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            run: 0,
+            trusted: false,
+            srtt: None,
+            network_rtt: None,
+            showing: false,
+            awaiting_since: None,
+            accept_input: true,
+            held: false,
+        }
+    }
 }
 
 impl Predictor {
+    /// Update latency from the QUIC connection's own RTT estimate. Unlike
+    /// timing application echoes, this cannot be distorted by a fast typing
+    /// cadence pairing each echo with a newer keystroke.
+    pub fn set_network_rtt(&mut self, rtt: Duration) {
+        if rtt.is_zero() {
+            // quinn reports zero before the first RTT sample is available.
+            return;
+        }
+        self.network_rtt = Some(rtt);
+        self.srtt = Some(rtt);
+        self.update_showing(rtt);
+    }
+
+    fn update_showing(&mut self, rtt: Duration) {
+        if rtt > SHOW_ABOVE {
+            self.showing = true;
+        } else if rtt < HIDE_BELOW {
+            self.showing = false;
+        }
+    }
+
     pub fn typed(&mut self, text: &str, cursor: CursorSnapshot, cols: usize, now: Instant) {
-        if self.awaiting_redraw {
-            self.interrupt();
+        if !self.accept_input || self.held {
             return;
         }
         if text.len() > 64 {
@@ -69,6 +115,10 @@ impl Predictor {
     }
 
     pub fn backspace(&mut self) {
+        if self.held {
+            self.interrupt();
+            return;
+        }
         let run = self.run;
         if let Some(ix) = self.pending.iter().rposition(|p| p.run == run) {
             self.pending.remove(ix);
@@ -77,17 +127,37 @@ impl Predictor {
         }
     }
 
-    /// Enter, control input, paste, or any non-echoable byte.
+    /// Enter was pressed: keep already-painted predictions visible until the
+    /// authoritative echo arrives, but do not predict any new input until the
+    /// remote has answered with output.
+    pub fn submit(&mut self) {
+        self.trusted = false;
+        self.accept_input = false;
+        self.held = self.pending.iter().any(|p| p.run == self.run);
+        if !self.held {
+            self.pending.clear();
+        }
+    }
+
+    /// Control input, paste, or any non-echoable byte.
     pub fn interrupt(&mut self) {
         self.pending.clear();
         self.run += 1;
         self.trusted = false;
-        self.awaiting_redraw = true;
+        self.held = false;
+        self.accept_input = false;
+    }
+
+    fn reset_pending(&mut self) {
+        self.pending.clear();
+        self.run += 1;
+        self.trusted = false;
+        self.held = false;
     }
 
     pub fn reset(&mut self) {
-        self.pending.clear();
-        self.interrupt();
+        self.reset_pending();
+        self.accept_input = false;
     }
 
     /// Forget pending predictions and trust after authoritative screen state
@@ -96,74 +166,88 @@ impl Predictor {
         self.pending.clear();
         self.run += 1;
         self.trusted = false;
-        self.awaiting_redraw = false;
+        self.held = false;
+        self.accept_input = true;
     }
 
-    /// Record that input bytes were sent to the remote so the next output
-    /// can produce an RTT sample.
+    /// Record that input bytes were sent to the remote. Only used as an RTT
+    /// fallback when no transport RTT is available (unit tests and early
+    /// pre-handshake input).
     pub fn sent(&mut self, now: Instant) {
-        self.awaiting_since.get_or_insert(now);
+        if self.network_rtt.is_none() {
+            self.awaiting_since.get_or_insert(now);
+        }
     }
 
     pub fn output(&mut self, emulator: &ShadowTerminal, now: Instant) {
-        if let Some(sent) = self.awaiting_since.take() {
-            let sample = now.saturating_duration_since(sent);
-            let srtt = match self.srtt {
-                Some(srtt) => (srtt * 7 + sample) / 8,
-                None => sample,
-            };
-            self.srtt = Some(srtt);
-            if srtt > SHOW_ABOVE {
-                self.showing = true;
-            } else if srtt < HIDE_BELOW {
-                self.showing = false;
+        if self.network_rtt.is_none() {
+            if let Some(sent) = self.awaiting_since.take() {
+                let sample = now.saturating_duration_since(sent);
+                let srtt = match self.srtt {
+                    Some(srtt) => (srtt * 7 + sample) / 8,
+                    None => sample,
+                };
+                self.srtt = Some(srtt);
+                self.update_showing(srtt);
             }
+        } else {
+            self.awaiting_since = None;
         }
-        self.awaiting_redraw = false;
+        self.accept_input = true;
+        let held = self.held;
         let deadline = self.echo_deadline();
         let Some(cursor) = emulator.cursor_point() else {
-            self.reset();
+            self.reset_pending();
             return;
         };
         let run = self.run;
-        let had_current = self.pending.iter().any(|p| p.run == run);
-        if self
-            .pending
-            .iter()
-            .find(|p| p.run == run)
-            .is_some_and(|first| cursor.row != first.row)
-        {
-            self.reset();
-            return;
+        if let Some(first) = self.pending.iter().find(|p| p.run == run) {
+            if cursor.row != first.row || cursor.col < first.col {
+                self.reset_pending();
+                return;
+            }
         }
         let mut wrong = false;
-        let mut confirmed_current = false;
         let mut trusted = self.trusted;
         self.pending.retain(|p| {
-            let echoed = emulator.live_char(p.row, p.col) == Some(p.ch)
-                && (cursor.row > p.row || (cursor.row == p.row && cursor.col > p.col));
-            if echoed {
-                if p.run == run {
-                    confirmed_current = true;
-                    if p.ch != ' ' {
-                        trusted = true;
-                    }
+            if p.run != run {
+                return false;
+            }
+            let live = emulator.live_char(p.row, p.col);
+            let ahead = cursor.row > p.row || (cursor.row == p.row && cursor.col > p.col);
+            if ahead && live == Some(p.ch) {
+                if !held && p.ch != ' ' {
+                    trusted = true;
                 }
                 return false;
+            }
+            if ahead {
+                // The remote moved past this cell without echoing the
+                // predicted character: withdraw immediately rather than
+                // masking the real output until the deadline.
+                wrong = true;
             }
             if now.saturating_duration_since(p.at) > deadline {
                 wrong = true;
             }
             true
         });
-        self.trusted = trusted && (confirmed_current || !had_current);
         if wrong {
-            self.reset();
+            self.reset_pending();
+            return;
+        }
+        self.trusted = trusted;
+        if held && !self.pending.iter().any(|p| p.run == run) {
+            self.held = false;
         }
     }
 
     fn echo_deadline(&self) -> Duration {
-        self.srtt.unwrap_or(SHOW_ABOVE) * 2 + ECHO_SLACK
+        let base = self
+            .srtt
+            .unwrap_or(Duration::from_millis(80))
+            .min(MAX_RTT_FOR_DEADLINE);
+        base * DEADLINE_RTT_FACTOR + ECHO_SLACK
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -185,7 +269,7 @@ impl Predictor {
     }
 
     pub fn overlay(&self) -> (Vec<(usize, usize, char)>, Option<CursorSnapshot>) {
-        if !self.showing || !self.trusted {
+        if !(self.held || (self.showing && self.trusted)) {
             return (Vec::new(), None);
         }
         let cells: Vec<_> = self
@@ -246,6 +330,12 @@ mod tests {
             self.predictor.output(&self.emulator, self.now);
         }
 
+        fn host_writes_after(&mut self, bytes: &[u8], latency: Duration) {
+            self.now += latency;
+            self.emulator.feed(bytes);
+            self.predictor.output(&self.emulator, self.now);
+        }
+
         fn shown(&self) -> String {
             self.predictor.overlay().0.iter().map(|c| c.2).collect()
         }
@@ -295,6 +385,17 @@ mod tests {
         r.host_writes(b"Z");
         assert_eq!(r.shown(), "");
         r.type_text("d");
+        assert_eq!(r.shown(), "");
+    }
+
+    #[test]
+    fn a_wrong_echo_wipes_predictions_without_waiting_for_expiry() {
+        let mut r = Remote::new();
+        r.type_text("a");
+        r.host_writes(b"a");
+        r.type_text("bc");
+        assert_eq!(r.shown(), "bc");
+        r.host_writes(b"Z");
         assert_eq!(r.shown(), "");
     }
 
@@ -367,5 +468,79 @@ mod tests {
         r.host_writes(b"a");
         r.type_text(&"x".repeat(40));
         assert_eq!(r.shown().len(), 20 - 3 - 1);
+    }
+
+    #[test]
+    fn partial_echo_keeps_the_unconfirmed_tail_painted() {
+        let mut r = Remote::new();
+        r.type_text("c");
+        r.host_writes(b"c");
+        r.type_text("lear");
+        assert_eq!(r.shown(), "lear");
+        r.host_writes(b"le");
+        assert_eq!(r.shown(), "ar");
+        r.type_text("!");
+        assert_eq!(r.shown(), "ar!");
+        r.host_writes(b"ar!");
+        assert_eq!(r.shown(), "");
+    }
+
+    #[test]
+    fn enter_holds_pending_predictions_until_their_echo_arrives() {
+        let mut r = Remote::new();
+        r.type_text("c");
+        r.host_writes(b"c");
+        r.type_text("lear");
+        assert_eq!(r.shown(), "lear");
+        r.host_writes(b"le");
+        assert_eq!(r.shown(), "ar");
+
+        r.predictor.submit();
+        // Enter must not make the unconfirmed tail vanish.
+        assert_eq!(r.shown(), "ar");
+        // New input is not predicted onto the submitted line.
+        r.type_text("x");
+        assert_eq!(r.shown(), "ar");
+
+        r.host_writes(b"ar\r\n");
+        assert_eq!(r.shown(), "");
+        // First input on the next line still waits for a confirming echo.
+        r.type_text("z");
+        assert_eq!(r.shown(), "");
+    }
+
+    #[test]
+    fn network_rtt_is_not_distorted_by_fast_typing_cadence() {
+        let mut r = Remote::new();
+        r.predictor.set_network_rtt(Duration::from_millis(200));
+        assert_eq!(r.predictor.srtt(), Some(Duration::from_millis(200)));
+
+        r.type_text("c");
+        // Echo arrives after the full RTT even though another key was typed
+        // 170 ms after the first.
+        r.now += Duration::from_millis(170);
+        r.type_text("l");
+        let cursor = r.cursor();
+        r.predictor.typed("e", cursor, 20, r.now);
+        r.host_writes_after(b"c", Duration::from_millis(30));
+        assert_eq!(r.predictor.srtt(), Some(Duration::from_millis(200)));
+        assert_eq!(r.shown(), "le");
+
+        r.host_writes_after(b"l", Duration::from_millis(170));
+        assert_eq!(r.shown(), "e");
+        r.host_writes_after(b"e", Duration::from_millis(170));
+        assert_eq!(r.shown(), "");
+    }
+
+    #[test]
+    fn send_submit_keeps_tail_visible_past_old_deadline() {
+        let mut r = Remote::new();
+        r.type_text("c");
+        r.host_writes(b"c");
+        r.type_text("lear");
+        r.host_writes(b"le");
+        r.now += Duration::from_millis(300);
+        assert!(r.shown() == "ar");
+        assert!(!r.predictor.expire(r.now));
     }
 }

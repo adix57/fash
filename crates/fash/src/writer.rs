@@ -7,8 +7,10 @@
 //! written or the session ends. When not attached to a TTY the writer is a
 //! plain passthrough.
 
+use std::fs::File;
 use std::io::{self, Write};
-use std::time::Instant;
+use std::os::fd::AsFd;
+use std::time::{Duration, Instant};
 
 use crate::emulator::{
     append_restored_modes, append_sgr, RestoreCell, ShadowTerminal, SCREEN_RESET,
@@ -18,6 +20,17 @@ use crate::predict::Predictor;
 /// Local input larger than this is treated as paste/bulk input and is never
 /// predicted.
 const MAX_PREDICTION_INPUT: usize = 64;
+
+/// Open an unbuffered handle to stdout so one screen update (withdraw,
+/// authoritative bytes, and repaint) reaches the terminal as a single write
+/// instead of being split by `Stdout`'s line buffering.
+pub fn terminal_stdout() -> io::Result<Box<dyn Write>> {
+    let stdout = io::stdout();
+    match stdout.as_fd().try_clone_to_owned() {
+        Ok(fd) => Ok(Box::new(File::from(fd))),
+        Err(_) => Ok(Box::new(stdout)),
+    }
+}
 
 #[derive(Debug)]
 struct PaintedCell {
@@ -60,19 +73,30 @@ impl<W: Write> ScreenWriter<W> {
         self.interactive
     }
 
+    /// Feed the QUIC connection's smoothed RTT into the predictor so
+    /// prediction thresholds and expiry do not depend on echo-pairing under a
+    /// fast typing cadence.
+    pub fn set_network_rtt(&mut self, rtt: Duration) {
+        if self.interactive {
+            self.predictor.set_network_rtt(rtt);
+        }
+    }
+
     /// Replace the terminal contents with a self-contained cached snapshot
     /// and rebuild the shadow emulator from that exact byte stream.
     pub fn show_cached(&mut self, snapshot: &[u8]) -> io::Result<()> {
         if !self.interactive {
             return Ok(());
         }
-        self.withdraw()?;
-        self.out.write_all(snapshot)?;
+        let mut frame = Vec::with_capacity(snapshot.len() + 64);
+        self.append_withdraw(&mut frame);
+        frame.extend_from_slice(snapshot);
         let cols = self.emulator.cols() as u16;
         let rows = self.emulator.rows() as u16;
         self.emulator = ShadowTerminal::new(cols, rows);
         self.emulator.feed(snapshot);
         self.predictor.clear();
+        self.out.write_all(&frame)?;
         self.out.flush()
     }
 
@@ -94,21 +118,23 @@ impl<W: Write> ScreenWriter<W> {
             self.out.write_all(replay)?;
             return self.out.flush();
         }
-        self.withdraw()?;
         let mut prefix = SCREEN_RESET.to_vec();
         if preserve_modes {
             let mode = self.emulator.mode();
             let visible = self.emulator.visible_cursor().is_some();
             append_restored_modes(&mut prefix, mode, visible);
         }
-        self.out.write_all(&prefix)?;
-        self.out.write_all(replay)?;
+        let mut frame = Vec::with_capacity(prefix.len() + replay.len() + 64);
+        self.append_withdraw(&mut frame);
+        frame.extend_from_slice(&prefix);
+        frame.extend_from_slice(replay);
         let cols = self.emulator.cols() as u16;
         let rows = self.emulator.rows() as u16;
         self.emulator = ShadowTerminal::new(cols, rows);
         self.emulator.feed(&prefix);
         self.emulator.feed(replay);
         self.predictor.clear();
+        self.out.write_all(&frame)?;
         self.out.flush()
     }
 
@@ -118,19 +144,23 @@ impl<W: Write> ScreenWriter<W> {
             self.out.write_all(bytes)?;
             return self.out.flush();
         }
-        self.withdraw()?;
-        self.out.write_all(bytes)?;
+        // Compose withdraw + authoritative bytes + repaint into one terminal
+        // write so partial echoes never flash an intermediate screen.
+        let mut frame = Vec::with_capacity(bytes.len() + 128);
+        self.append_withdraw(&mut frame);
+        frame.extend_from_slice(bytes);
         self.emulator.feed(bytes);
         self.predictor.output(&self.emulator, now);
         if !self.emulator.can_predict() {
             self.predictor.reset();
         }
-        self.paint()?;
+        self.append_paint(&mut frame);
+        self.out.write_all(&frame)?;
         self.out.flush()
     }
 
     /// Record that input bytes were sent (or queued for sending) to the remote
-    /// so the next output chunk can provide an RTT sample.
+    /// so the next output chunk can provide an RTT fallback sample.
     pub fn sent(&mut self, now: Instant) {
         if self.interactive {
             self.predictor.sent(now);
@@ -143,25 +173,53 @@ impl<W: Write> ScreenWriter<W> {
         if !self.interactive || data.is_empty() {
             return Ok(());
         }
-        self.withdraw()?;
+        let mut frame = Vec::with_capacity(128);
+        self.append_withdraw(&mut frame);
         if data == [0x7f] || data == [0x08] {
             self.predictor.backspace();
-        } else if data.len() <= MAX_PREDICTION_INPUT
-            && data.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
-            && self.emulator.can_predict()
-        {
-            if let Some(cursor) = self.emulator.visible_cursor() {
-                // All bytes are printable ASCII, so UTF-8 cannot fail.
-                let text = std::str::from_utf8(data).unwrap_or_default();
-                let cols = self.emulator.cols();
-                self.predictor.typed(text, cursor, cols, now);
+        } else {
+            let mut handled = false;
+            let mut text: Option<&[u8]> = None;
+            let mut enter = false;
+            if let Some(prefix) = data
+                .strip_suffix(b"\r")
+                .or_else(|| data.strip_suffix(b"\n"))
+            {
+                if prefix.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+                    handled = true;
+                    enter = true;
+                    if !prefix.is_empty() {
+                        text = Some(prefix);
+                    }
+                }
+            } else if data.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+                handled = true;
+                text = Some(data);
+            }
+            if handled {
+                if let Some(text) = text {
+                    if text.len() > MAX_PREDICTION_INPUT || !self.emulator.can_predict() {
+                        self.predictor.interrupt();
+                    } else if let Some(cursor) = self.emulator.visible_cursor() {
+                        // All bytes are printable ASCII, so UTF-8 cannot fail.
+                        let text = std::str::from_utf8(text).unwrap_or_default();
+                        let cols = self.emulator.cols();
+                        self.predictor.typed(text, cursor, cols, now);
+                    } else {
+                        self.predictor.interrupt();
+                    }
+                }
+                if enter {
+                    // Enter keeps the currently painted tail visible until its
+                    // echo arrives instead of shrinking the line and regrowing.
+                    self.predictor.submit();
+                }
             } else {
                 self.predictor.interrupt();
             }
-        } else {
-            self.predictor.interrupt();
         }
-        self.paint()?;
+        self.append_paint(&mut frame);
+        self.out.write_all(&frame)?;
         self.out.flush()
     }
 
@@ -170,8 +228,10 @@ impl<W: Write> ScreenWriter<W> {
         if !self.interactive {
             return Ok(());
         }
-        self.withdraw()?;
+        let mut frame = Vec::new();
+        self.append_withdraw(&mut frame);
         self.predictor.interrupt();
+        self.out.write_all(&frame)?;
         self.out.flush()
     }
 
@@ -193,7 +253,9 @@ impl<W: Write> ScreenWriter<W> {
         if !self.predictor.expire(now) {
             return Ok(false);
         }
-        self.withdraw()?;
+        let mut frame = Vec::new();
+        self.append_withdraw(&mut frame);
+        self.out.write_all(&frame)?;
         self.out.flush()?;
         Ok(true)
     }
@@ -204,8 +266,10 @@ impl<W: Write> ScreenWriter<W> {
         if !self.interactive {
             return Ok(());
         }
-        self.withdraw()?;
+        let mut frame = Vec::new();
+        self.append_withdraw(&mut frame);
         self.predictor.clear();
+        self.out.write_all(&frame)?;
         self.out.flush()
     }
 
@@ -213,9 +277,11 @@ impl<W: Write> ScreenWriter<W> {
         if !self.interactive {
             return Ok(());
         }
-        self.withdraw()?;
+        let mut frame = Vec::new();
+        self.append_withdraw(&mut frame);
         self.emulator.resize(cols, rows);
         self.predictor.clear();
+        self.out.write_all(&frame)?;
         self.out.flush()
     }
 
@@ -231,50 +297,50 @@ impl<W: Write> ScreenWriter<W> {
     /// Remove any painted overlay and flush before detaching.
     pub fn finish(&mut self) -> io::Result<()> {
         if self.interactive {
-            self.withdraw()?;
+            let mut frame = Vec::new();
+            self.append_withdraw(&mut frame);
             self.predictor.clear();
+            self.out.write_all(&frame)?;
             self.out.flush()?;
         }
         Ok(())
     }
 
-    fn withdraw(&mut self) -> io::Result<()> {
+    fn append_withdraw(&mut self, buf: &mut Vec<u8>) {
         let Some(painted) = self.painted.take() else {
-            return Ok(());
+            return;
         };
         if painted.cells.is_empty() {
-            return Ok(());
+            return;
         }
-        let mut buf = Vec::with_capacity(64 + painted.cells.len() * 24);
         let left = painted.end_col.saturating_sub(painted.base_col);
-        append_move_left(&mut buf, left);
+        append_move_left(buf, left);
 
         let mut cur = painted.base_col;
         for cell in &painted.cells {
             if cell.col > cur {
-                append_move_right(&mut buf, cell.col - cur);
+                append_move_right(buf, cell.col - cur);
             }
-            append_sgr(&mut buf, &cell.orig.style);
+            append_sgr(buf, &cell.orig.style);
             let mut ch_buf = [0u8; 4];
             buf.extend_from_slice(cell.orig.ch.encode_utf8(&mut ch_buf).as_bytes());
             cur = cell.col + 1;
         }
         let back = cur.saturating_sub(painted.base_col);
-        append_move_left(&mut buf, back);
-        append_sgr(&mut buf, &self.emulator.template_style());
-        self.out.write_all(&buf)
+        append_move_left(buf, back);
+        append_sgr(buf, &self.emulator.template_style());
     }
 
-    fn paint(&mut self) -> io::Result<()> {
+    fn append_paint(&mut self, buf: &mut Vec<u8>) {
         if !self.interactive || self.painted.is_some() || !self.emulator.can_predict() {
-            return Ok(());
+            return;
         }
         let (predicted, _) = self.predictor.overlay();
         if predicted.is_empty() {
-            return Ok(());
+            return;
         }
         let Some(base) = self.emulator.visible_cursor() else {
-            return Ok(());
+            return;
         };
         let cols = self.emulator.cols();
         let mut cells = Vec::with_capacity(predicted.len());
@@ -295,29 +361,26 @@ impl<W: Write> ScreenWriter<W> {
             previous_col = Some(col);
         }
         if cells.is_empty() {
-            return Ok(());
+            return;
         }
 
         let style = self.emulator.template_style();
-        let mut buf = Vec::with_capacity(32 + cells.len() * 8);
-        append_sgr(&mut buf, &style);
+        append_sgr(buf, &style);
         let mut cur = base.col;
         for cell in &cells {
             if cell.col > cur {
-                append_move_right(&mut buf, cell.col - cur);
+                append_move_right(buf, cell.col - cur);
             }
             let mut ch_buf = [0u8; 4];
             buf.extend_from_slice(cell.ch.encode_utf8(&mut ch_buf).as_bytes());
             cur = cell.col + 1;
         }
         let end_col = cur;
-        self.out.write_all(&buf)?;
         self.painted = Some(Painted {
             base_col: base.col,
             end_col,
             cells,
         });
-        Ok(())
     }
 }
 
@@ -336,7 +399,9 @@ fn append_move_left(buf: &mut Vec<u8>, amount: usize) {
 impl<W: Write> Drop for ScreenWriter<W> {
     fn drop(&mut self) {
         if self.painted.is_some() {
-            let _ = self.withdraw();
+            let mut frame = Vec::new();
+            self.append_withdraw(&mut frame);
+            let _ = self.out.write_all(&frame);
             let _ = self.out.flush();
         }
     }
@@ -716,5 +781,96 @@ mod tests {
         // Impossible/inconsistent offsets fail closed to a full replay.
         assert_eq!(plan_replay(21, 20, 10), ReplayPlan::Full);
         assert_eq!(plan_replay(0, 5, 9), ReplayPlan::Full);
+    }
+
+    fn row_string(emulator: &ShadowTerminal, row: usize) -> String {
+        (0..emulator.cols())
+            .map(|col| emulator.live_char(row, col).unwrap_or(' '))
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn enter_never_hides_unconfirmed_predicted_tail() {
+        let now = Instant::now();
+        let mut writer = ScreenWriter::new(Vec::new(), 20, 4, true);
+        attach(&mut writer, now).unwrap();
+        writer.local_input(b"c", now).unwrap();
+        writer.sent(now);
+        writer.write_authoritative(b"c", now + RTT).unwrap();
+
+        writer.local_input(b"lear", now + RTT).unwrap();
+        assert_eq!(row_string(&fresh(&writer), 0), "$ clear");
+        // Partial echo must leave the unconfirmed tail painted.
+        writer.write_authoritative(b"le", now + RTT * 2).unwrap();
+        assert_eq!(row_string(&fresh(&writer), 0), "$ clear");
+        // Pressing Enter must not shrink the line before the echo arrives.
+        writer.local_input(b"\r", now + RTT * 2).unwrap();
+        assert_eq!(row_string(&fresh(&writer), 0), "$ clear");
+
+        writer
+            .write_authoritative(b"ar\r\n", now + RTT * 3)
+            .unwrap();
+        assert_eq!(row_string(&fresh(&writer), 0), "$ clear");
+        assert_physical_matches(&writer);
+        writer.finish().unwrap();
+        assert_physical_matches(&writer);
+    }
+
+    #[test]
+    fn prediction_survives_old_short_deadline_and_network_rtt() {
+        let now = Instant::now();
+        let mut writer = ScreenWriter::new(Vec::new(), 20, 4, true);
+        attach(&mut writer, now).unwrap();
+        writer.set_network_rtt(Duration::from_millis(200));
+        writer.local_input(b"a", now).unwrap();
+        writer.sent(now);
+        writer.write_authoritative(b"a", now + RTT).unwrap();
+        writer.local_input(b"bc", now + RTT).unwrap();
+        // Old deadline was 2*RTT+150ms (~310ms); a transient 300ms echo
+        // delay must not withdraw the tail now.
+        assert!(!writer
+            .expire_prediction(now + RTT + Duration::from_millis(300))
+            .unwrap());
+        assert_eq!(row_string(&fresh(&writer), 0), "$ abc");
+        writer.write_authoritative(b"bc", now + RTT * 2).unwrap();
+        assert_physical_matches(&writer);
+    }
+
+    #[test]
+    fn each_screen_update_is_written_as_one_chunk() {
+        #[derive(Default)]
+        struct CountingWriter {
+            writes: usize,
+            flushes: usize,
+            bytes: Vec<u8>,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let now = Instant::now();
+        let mut writer = ScreenWriter::new(CountingWriter::default(), 20, 4, true);
+        writer.start_full_replay(b"$ ", now).unwrap();
+        writer.local_input(b"a", now).unwrap();
+        writer.sent(now);
+        writer.write_authoritative(b"a", now + RTT).unwrap();
+
+        let before = writer.inner().writes;
+        writer.local_input(b"bc", now + RTT).unwrap();
+        assert_eq!(writer.inner().writes, before + 1);
+        let before = writer.inner().writes;
+        writer.write_authoritative(b"b", now + RTT * 2).unwrap();
+        assert_eq!(writer.inner().writes, before + 1);
+        assert!(writer.inner().flushes > 0);
     }
 }

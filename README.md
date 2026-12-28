@@ -189,14 +189,23 @@ or prediction and is passed through verbatim.
 Local echo prediction is strictly client-side. It paints a predicted cell only
 on the normal screen with a visible cursor, only for short chunks of printable
 ASCII, and only after the remote side has echoed a non-space character for the
-current input run; it is enabled only once measured RTT exceeds ~30 ms. Enter,
-control bytes, escape sequences, paste-sized chunks, alternate screen, insert
-mode, and authoritative state resets all withdraw predictions and clear trust.
-Predicted bytes are only injected when the output stream ends at a complete
-escape-sequence boundary and no synchronized update is pending. Every painted
-cell is restored from the shadow terminal model (glyph, SGR, cursor) before any
-authoritative output, expiry, resize, or exit, so the remote stream remains the
-single source of truth.
+current input run; it is enabled using the QUIC connection's own RTT once it
+exceeds ~12 ms. Using transport RTT instead of timing application echoes keeps
+prediction stable at fast typing cadences, and the echo deadline is generous
+enough that RTT jitter does not withdraw a still-pending tail. Pressing Enter
+keeps already-painted predictions visible until the authoritative echo arrives
+instead of shrinking the line and regrowing it, and each screen update
+(withdraw, authoritative bytes, repaint) is emitted as one write to an
+unbuffered terminal handle so partial echoes never flash an intermediate
+screen. Control bytes, escape sequences, paste-sized chunks, alternate screen,
+insert mode, mismatched echo, and authoritative state resets withdraw
+predictions and clear trust; the first character on a new prompt waits for its
+echo so no-echo password prompts are never painted. Predicted bytes are only
+injected when the output stream ends at a complete escape-sequence boundary
+and no synchronized update is pending. Every painted cell is restored from the
+shadow terminal model (glyph, SGR, cursor) before any authoritative output,
+expiry, resize, or exit, so the remote stream remains the single source of
+truth.
 
 `fash attach <id_or_name>` resolves the target server-side in the same attach
 connection (protocol v2 `AttachTarget`), avoiding a separate `ListSessions`

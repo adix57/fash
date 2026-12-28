@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -851,7 +851,8 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
     });
     let _stdin_guard = AbortOnDrop(stdin_task);
 
-    let mut writer = ScreenWriter::new(io::stdout(), cols, rows, interactive);
+    let stdout = crate::writer::terminal_stdout().context("open terminal output")?;
+    let mut writer = ScreenWriter::new(stdout, cols, rows, interactive);
     let target_fp = cache::target_fingerprint(transport.target());
     let screen_cache = ScreenCache::new(transport.target().screens_dir.clone());
     let cache_ctx = CacheContext {
@@ -1081,6 +1082,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
         }
 
         let connection = live.connection.clone();
+        writer.set_network_rtt(connection.rtt());
         let control_tx = live.control_tx.clone();
         let data_tx = live.data_tx.clone();
         let closed = connection.closed();
@@ -1092,6 +1094,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                 maybe_output = live.output_rx.recv(), if output_open => match maybe_output {
                     Some(chunk) => {
                         let now = Instant::now();
+                        writer.set_network_rtt(connection.rtt());
                         if let Err(e) = writer
                             .write_authoritative(&chunk, now)
                             .context("write terminal output")
@@ -1127,6 +1130,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                 maybe_input = input_rx.recv(), if !input_eof => match maybe_input {
                     Some(bytes) if bytes.is_empty() => {
                         let now = Instant::now();
+                        writer.set_network_rtt(connection.rtt());
                         let mut data = Vec::new();
                         machine.flush_pending(&mut data);
                         if !data.is_empty() {
@@ -1161,6 +1165,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                         let mut urgent = Vec::new();
                         let detach = machine.process(&bytes, &mut data, &mut urgent);
                         let now = Instant::now();
+                        writer.set_network_rtt(connection.rtt());
                         if !urgent.is_empty() || detach {
                             if let Err(e) = writer
                                 .interrupt_prediction()

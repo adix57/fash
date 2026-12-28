@@ -58,7 +58,7 @@ Thin native client.
 | `tickets.rs` | Persistent TLS 1.3 ticket store under `~/.local/state/fash/tickets/` (dir `0700`, files `0600`), implementing `rustls::client::ClientSessionStore`. Ticket keys are scoped by a SHA-256 fingerprint of the trust configuration (CA cert, client cert/key, server name). Enables `into_0rtt()` across process restarts without allowing a cached ticket to bypass changed trust material. |
 | `client.rs` | Endpoint setup, 0-RTT connect, control RPCs (`AttachTarget` v2), attach/session handle, data stream bridge with backpressure, cached-screen preload, early stdin capture and reconnect key queue, replay-offset deduplication, EOF/fatal-error policy, reconnect loop with exponential backoff. |
 | `emulator.rs` | Shadow client-side terminal (`alacritty_terminal` + `vte` parser) that mirrors authoritative output for prediction underlay and renders self-contained ANSI snapshots; restores cursor, SGR, and input/reporting modes after reset. |
-| `predict.rs` | Conservative local echo predictor: RTT-gated trust, echo confirmation, expiry, mismatch withdrawal, and guards for control keys, paste-sized input, alternate screen, and insert mode. |
+| `predict.rs` | Conservative local echo predictor: QUIC-RTT-gated trust, echo confirmation, Enter-held pending tail, generous expiry, immediate mismatch withdrawal, and guards for control keys, paste-sized input, alternate screen, and insert mode. |
 | `cache.rs` | Private postcard-encoded instant-screen snapshots under `~/.local/state/fash/screens/` (`0700` dir, `0600` files), validated by target fingerprint, attach key, dimensions, age, magic/version, and returned `session_id`/offset. |
 | `writer.rs` | Sole interactive stdout owner: authoritative bytes pass through unchanged, temporary predicted cells are painted and restored exactly (glyph, SGR, cursor), cached/full/resume replay emits resets and preserved modes, and `plan_replay` implements consumed-offset deduplication. |
 | `term.rs` | `RawModeGuard` RAII (`enable_raw_mode` + `Drop`), panic hook, `SIGWINCH` watcher, `Ctrl+] d` detach / `Ctrl+] Ctrl+]` literal `0x1d` state machine. |
@@ -223,12 +223,14 @@ Tokio worker threads:
   hook restores the terminal before printing the panic message. For an
   interactive attach, raw mode and the stdin reader start before networking.
 - **Single output owner**: `ScreenWriter` is the only writer to stdout during
-  an attached session. Authoritative PTY bytes pass through unchanged. When a
-  prediction is painted, only the temporary cells are added using relative
-  horizontal moves and SGR; the glyph, SGR, and cursor are restored from the
-  shadow terminal model before any authoritative byte, prediction expiry,
-  resize, detach, or exit. Non-TTY sessions bypass all rendering and prediction
-  and receive verbatim bytes.
+  an attached session and writes through an unbuffered cloned stdout handle.
+  Each operation composes withdraw + authoritative bytes + repaint into a
+  single write, so partial echoes never expose an intermediate frame.
+  Authoritative PTY bytes pass through unchanged. When a prediction is painted,
+  only the temporary cells are added using relative horizontal moves and SGR;
+  the glyph, SGR, and cursor are restored from the shadow terminal model before
+  any authoritative byte, prediction expiry, resize, detach, or exit. Non-TTY
+  sessions bypass all rendering and prediction and receive verbatim bytes.
 - **Shadow terminal**: `ShadowTerminal` uses `alacritty_terminal` with a `vte`
   parser purely to mirror the visible screen for safe underlay restoration and
   instant-screen snapshots. It never drives screen diffing of authoritative
@@ -249,16 +251,22 @@ Tokio worker threads:
   stream offset before applying any replay delta. Invalid, stale, mismatched,
   or non-private cache entries are ignored.
 - **Prediction safety**: `Predictor` only paints after a non-space echo has
-  proved the remote echoes ordinary input for the current run, only when
-  smoothed RTT is above ~30 ms, only on the normal bottom screen with a visible
-  cursor, and only for short printable-ASCII chunks. Wide/zero-width/hyperlink
-  underlay cells, alternate screen, insert mode, control input, Enter, paste
-  chunks (`> 64` bytes), wrong echo, prompt changes, expiry, and external state
-  resets all withdraw the overlay and clear trust. Prediction is also blocked
-  whenever the authoritative byte stream is mid-escape/control string/UTF-8 or
-  inside a synchronized update, so predicted bytes are never injected into an
-  incomplete control sequence. Passwords typed at prompts are therefore never
-  predicted.
+  proved the remote echoes ordinary input for the current run, only when the
+  QUIC connection's own smoothed RTT is above ~12 ms (so fast typing cadences
+  cannot distort the measurement), only on the normal bottom screen with a
+  visible cursor, and only for short printable-ASCII chunks. The expiry
+  deadline scales with transport RTT plus generous slack (capped to bound
+  stale overlays). Enter holds already-painted predictions until their echo
+  arrives instead of withdrawing them while submitting, and new input is not
+  predicted on a held line. Wide/zero-width/hyperlink underlay cells, alternate
+  screen, insert mode, control input, paste chunks (`> 64` bytes), mismatched
+  echo (detected as soon as the cursor overtakes a prediction), prompt changes,
+  expiry, and external state resets all withdraw the overlay and clear trust.
+  Prediction is also blocked whenever the authoritative byte stream is
+  mid-escape/control string/UTF-8 or inside a synchronized update, so predicted
+  bytes are never injected into an incomplete control sequence. The first
+  character on a new prompt still waits for its echo, so passwords typed at
+  no-echo prompts are never predicted.
 - `SIGWINCH` triggers `crossterm::terminal::size()`, resizes both the shadow
   terminal and remote PTY via `Resize`, and withdraws predictions.
 - Detach state machine:
