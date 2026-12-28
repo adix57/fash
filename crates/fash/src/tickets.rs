@@ -48,6 +48,7 @@ struct StoreState {
 #[derive(Debug)]
 pub struct PersistentTicketStore {
     dir: PathBuf,
+    scope: String,
     state: Mutex<StoreState>,
 }
 
@@ -55,9 +56,18 @@ impl PersistentTicketStore {
     /// Open (or create) the ticket directory with mode 0700 and load any
     /// existing ticket files, tightening their permissions to 0600.
     pub fn open(dir: PathBuf) -> Result<Arc<Self>, TicketError> {
+        Self::open_scoped(dir, String::new())
+    }
+
+    /// Open the ticket store scoped to a trust configuration (CA, client
+    /// identity, and server name). Tickets from another scope are never
+    /// loaded or returned, so a ticket obtained under one TLS identity cannot
+    /// bypass certificate verification for a differently configured target.
+    pub fn open_scoped(dir: PathBuf, scope: String) -> Result<Arc<Self>, TicketError> {
         ensure_private_dir(&dir)?;
         let store = Self {
             dir,
+            scope,
             state: Mutex::new(StoreState::default()),
         };
         store.load_existing();
@@ -79,15 +89,35 @@ impl PersistentTicketStore {
     }
 
     pub fn has_ticket(&self, server_name: &str) -> bool {
-        lock_state(&self.state).tickets.contains_key(server_name)
+        let key = self.scoped_key(server_name);
+        lock_state(&self.state).tickets.contains_key(&key)
     }
 
+    fn scoped_key(&self, server_name: &str) -> String {
+        if self.scope.is_empty() {
+            server_name.to_string()
+        } else {
+            format!("{}\x1f{server_name}", self.scope)
+        }
+    }
+
+    fn owns_key(&self, key: &str) -> bool {
+        if self.scope.is_empty() {
+            true
+        } else {
+            key.strip_prefix(&self.scope)
+                .is_some_and(|rest| rest.starts_with('\x1f'))
+        }
+    }
+
+    #[cfg(test)]
     fn file_path(&self, server_name: &str) -> PathBuf {
-        self.dir.join(format!(
-            "{:016x}.{}",
-            fnv1a64(server_name.as_bytes()),
-            FILE_SUFFIX
-        ))
+        self.file_path_for_key(&self.scoped_key(server_name))
+    }
+
+    fn file_path_for_key(&self, key: &str) -> PathBuf {
+        self.dir
+            .join(format!("{:016x}.{}", fnv1a64(key.as_bytes()), FILE_SUFFIX))
     }
 
     fn load_existing(&self) {
@@ -122,30 +152,39 @@ impl PersistentTicketStore {
                     continue;
                 }
             };
-            if let Some((name, ticket)) = decode_file(&bytes) {
-                let expected = self.file_path(&name);
+            if let Some((key, ticket)) = decode_file(&bytes) {
+                if !self.owns_key(&key) {
+                    continue;
+                }
+                let expected = self.file_path_for_key(&key);
                 if expected == path {
-                    lock_state(&self.state).tickets.insert(name, ticket);
+                    lock_state(&self.state).tickets.insert(key, ticket);
                 }
             }
         }
     }
 
+    #[cfg(test)]
     fn persist(&self, server_name: &str, ticket: &[u8]) {
-        if let Err(e) = self.write_ticket_file(server_name, ticket) {
+        let key = self.scoped_key(server_name);
+        self.persist_key(&key, ticket);
+    }
+
+    fn persist_key(&self, key: &str, ticket: &[u8]) {
+        if let Err(e) = self.write_ticket_file(key, ticket) {
             tracing::warn!(dir = %self.dir.display(), "failed to persist TLS ticket: {e}");
         }
     }
 
-    fn write_ticket_file(&self, server_name: &str, ticket: &[u8]) -> Result<(), TicketError> {
+    fn write_ticket_file(&self, key: &str, ticket: &[u8]) -> Result<(), TicketError> {
         ensure_private_dir(&self.dir)?;
-        let final_path = self.file_path(server_name);
-        let data = encode_file(server_name, ticket);
+        let final_path = self.file_path_for_key(key);
+        let data = encode_file(key, ticket);
         static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp_path = self.dir.join(format!(
             ".{:016x}.{}.{}.tmp",
-            fnv1a64(server_name.as_bytes()),
+            fnv1a64(key.as_bytes()),
             std::process::id(),
             seq
         ));
@@ -188,8 +227,8 @@ impl PersistentTicketStore {
         write_result
     }
 
-    fn remove_ticket_file(&self, server_name: &str) {
-        let path = self.file_path(server_name);
+    fn remove_ticket_file(&self, key: &str) {
+        let path = self.file_path_for_key(key);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -202,13 +241,13 @@ impl PersistentTicketStore {
 
 impl ClientSessionStore for PersistentTicketStore {
     fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
-        let key = server_name.to_str().into_owned();
+        let key = self.scoped_key(server_name.to_str().as_ref());
         lock_state(&self.state).kx_hints.insert(key, group);
     }
 
     fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
-        let key = server_name.to_str();
-        lock_state(&self.state).kx_hints.get(key.as_ref()).copied()
+        let key = self.scoped_key(server_name.to_str().as_ref());
+        lock_state(&self.state).kx_hints.get(&key).copied()
     }
 
     fn set_tls12_session(
@@ -230,12 +269,12 @@ impl ClientSessionStore for PersistentTicketStore {
         server_name: ServerName<'static>,
         value: Tls13ClientSessionValue,
     ) {
-        let key = server_name.to_str().into_owned();
+        let key = self.scoped_key(server_name.to_str().as_ref());
         let raw = value.to_persisted();
         lock_state(&self.state)
             .tickets
             .insert(key.clone(), raw.clone());
-        self.persist(&key, &raw);
+        self.persist_key(&key, &raw);
     }
 
     fn take_tls13_ticket(
@@ -255,7 +294,7 @@ impl ClientSessionStore for PersistentTicketStore {
         server_cert_verifier: &Arc<dyn ServerCertVerifier>,
         client_creds: &Arc<dyn ResolvesClientCert>,
     ) -> Option<Tls13ClientSessionValue> {
-        let key = server_name.to_str().into_owned();
+        let key = self.scoped_key(server_name.to_str().as_ref());
         let raw = lock_state(&self.state).tickets.remove(&key)?;
         // A ticket is single-use; consume the persisted copy as well so it can
         // never be replayed by a later process.
@@ -439,6 +478,26 @@ mod tests {
             PersistentTicketStore::open(link).unwrap_err(),
             TicketError::NotPrivateDir(_)
         ));
+    }
+
+    #[test]
+    fn scoped_stores_do_not_share_tickets() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("tickets");
+        let a = PersistentTicketStore::open_scoped(dir.clone(), "scope-a".into()).unwrap();
+        a.persist("example", b"ticket-a");
+        assert!(a.file_path("example").exists());
+        assert_ne!(a.file_path("example"), {
+            let b = PersistentTicketStore::open_scoped(dir.clone(), "scope-b".into()).unwrap();
+            b.file_path("example")
+        });
+
+        let b = PersistentTicketStore::open_scoped(dir.clone(), "scope-b".into()).unwrap();
+        assert!(!b.has_ticket("example"));
+        assert_eq!(b.ticket_count(), 0);
+        let a = PersistentTicketStore::open_scoped(dir, "scope-a".into()).unwrap();
+        assert!(a.has_ticket("example"));
+        assert_eq!(a.ticket_count(), 1);
     }
 
     #[test]

@@ -1,20 +1,24 @@
 //! `fash` — thin native client for `fashd`.
 
+pub mod cache;
 pub mod cli;
 pub mod client;
 pub mod config;
+pub mod emulator;
+pub mod predict;
 pub mod term;
 pub mod tickets;
 mod udp;
+pub mod writer;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::cli::{Cli, Command, ConfigAction};
-use crate::client::Transport;
+use crate::client::{AttachRequest, Transport};
 use crate::config::{ClientConfig, Target};
 
 fn load_config(cli: &Cli) -> Result<(ClientConfig, PathBuf)> {
@@ -35,18 +39,6 @@ fn load_config(cli: &Cli) -> Result<(ClientConfig, PathBuf)> {
 fn resolve_target(cfg: &ClientConfig, dir: &Path, host_arg: Option<&str>) -> Result<Target> {
     cfg.resolve_target_arg(host_arg, dir)
         .context("resolve host target")
-}
-
-async fn resolve_session_id(transport: &Transport, target: &str) -> Result<String> {
-    let sessions = transport.list_sessions().await.context("list sessions")?;
-    if let Some(session) = sessions.iter().find(|s| s.id == target) {
-        return Ok(session.id.clone());
-    }
-    let by_name: Vec<_> = sessions.iter().filter(|s| s.name == target).collect();
-    match by_name.last() {
-        Some(session) => Ok(session.id.clone()),
-        None => Err(anyhow!("session not found: {target}")),
-    }
 }
 
 fn generate_session_name() -> String {
@@ -106,7 +98,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
         .context("connect transport setup")?;
 
     match &cli.command {
-        None => client::attach_interactive(&transport, None, None)
+        None => client::attach_interactive(&transport, AttachRequest::Default)
             .await
             .context("attach"),
         Some(Command::New { name }) => {
@@ -115,7 +107,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
                 Some(_) => bail!("session name must not be empty"),
                 None => generate_session_name(),
             };
-            client::attach_interactive(&transport, None, Some(&name))
+            client::attach_interactive(&transport, AttachRequest::New(name))
                 .await
                 .context("create session")
         }
@@ -138,8 +130,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Some(Command::Attach { target }) => {
-            let id = resolve_session_id(&transport, target).await?;
-            client::attach_interactive(&transport, Some(&id), None)
+            client::attach_interactive(&transport, AttachRequest::Target(target.clone()))
                 .await
                 .context("attach")
         }

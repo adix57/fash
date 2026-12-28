@@ -57,6 +57,9 @@ struct Attachment {
 
 struct SessionState {
     ring: RingBuffer,
+    /// Total bytes ever appended to the ring. Used by clients to deduplicate
+    /// replay snapshots across reconnects.
+    produced: u64,
     attachment: Option<Attachment>,
 }
 
@@ -114,6 +117,7 @@ impl Session {
         let cancel = CancellationToken::new();
         let state = Arc::new(Mutex::new(SessionState {
             ring: RingBuffer::new(opts.replay_buffer_bytes),
+            produced: 0,
             attachment: None,
         }));
 
@@ -156,6 +160,7 @@ impl Session {
                 let attachment_tx = {
                     let mut st = lock(&fanout_state);
                     st.ring.write(&chunk);
+                    st.produced = st.produced.saturating_add(chunk.len() as u64);
                     st.attachment.as_ref().map(|a| a.tx.clone())
                 };
                 if let Some(tx) = attachment_tx {
@@ -292,28 +297,29 @@ impl Session {
     }
 
     /// Atomically snapshot the replay buffer and register a new attachment.
-    /// Any previous attachment is replaced and cancelled.
+    /// Any previous attachment is replaced and cancelled. The returned
+    /// `replay_end` is the session output offset just past the snapshot.
     pub fn attach(
         &self,
         attachment_id: u64,
-    ) -> (Vec<u8>, mpsc::Receiver<Bytes>, CancellationToken) {
+    ) -> (Vec<u8>, u64, mpsc::Receiver<Bytes>, CancellationToken) {
         let (tx, rx) = mpsc::channel::<Bytes>(ATTACHMENT_QUEUE_CHUNKS);
         let cancel = CancellationToken::new();
-        let old = {
+        let (replay, replay_end, old) = {
             let mut st = lock(&self.state);
             let replay = st.ring.snapshot();
+            let replay_end = st.produced;
             let old = st.attachment.replace(Attachment {
                 id: attachment_id,
                 tx,
                 cancel: cancel.clone(),
             });
-            (replay, old)
+            (replay, replay_end, old)
         };
-        let (replay, old) = old;
         if let Some(old) = old {
             old.cancel.cancel();
         }
-        (replay, rx, cancel)
+        (replay, replay_end, rx, cancel)
     }
 
     /// Remove the attachment only if its id matches (avoids an old connection

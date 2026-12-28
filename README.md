@@ -8,8 +8,16 @@ with mutual TLS 1.3**.
 - **No cold shell, no handshake wait:** the daemon keeps a pool of pre-warmed
   shells, and the client reconnects with 0-RTT TLS early data using tickets
   persisted on disk.
+- **Instant-feeling attach:** a validated cached screen is painted before the
+  network handshake finishes, typed input is captured and queued immediately,
+  and once attached only the unseen output tail is applied.
+- **Safe client-side echo:** on high-latency links the client can paint
+  conservative local predictions for ordinary printable input after learning
+  that the shell echoes it. Predictions are withdrawn on mismatch or timeout
+  and are disabled for alt-screen, insert mode, control keys, pasted chunks,
+  and password prompts.
 - **Sessions survive disconnects:** detach and reattach to the same PTY; recent
-  output is replayed from a ring buffer.
+  output is replayed from a ring buffer with offset-based deduplication.
 - **Out-of-band control:** raw PTY bytes travel on one QUIC stream while control
   frames (`Resize`, `UrgentSignal`, `Detach`, `KillSession`, …) travel on a
   separate stream so `Ctrl-C` works even during an output flood.
@@ -27,7 +35,7 @@ protocol, state machine, and security model.
 ```
 crates/fash-proto   Shared protocol types, framing, TLS builders, permission checks
 crates/fashd        Persistent QUIC/mTLS daemon (PTY engine, warm pool, registry)
-crates/fash         Thin native client (raw terminal, detach, reconnect, 0-RTT)
+crates/fash         Native client (raw terminal, cached screen, gated echo prediction, 0-RTT)
 scripts/gen-certs.sh   Generate a private mTLS CA + server/client certificates
 scripts/bench.sh       Self-contained loopback benchmark
 deploy/fashd.service   Hardened systemd --user unit
@@ -159,13 +167,56 @@ Inside an attached session:
 
 If the connection drops unexpectedly while attached, the client reconnects
 silently to the same session ID with exponential backoff (250 ms → 4 s,
-jittered), using 0-RTT when a cached TLS ticket is available, and replays the
-ring-buffer snapshot (`Attached.replay_bytes`) before resuming live output.
+jittered), using 0-RTT when a cached TLS ticket is available. Keystrokes typed
+while disconnected are queued in order (and Ctrl-C / Ctrl-\ / Ctrl-Z remain
+out-of-band `UrgentSignal` frames). `Attached` reports `replay_end`, the total
+PTY output offset covered by `replay_bytes`. The client tracks the bytes it has
+already consumed and applies only the unseen tail; if the replay ring wrapped
+past that offset it performs a full replay while preserving active terminal
+modes.
+
+The client keeps a private instant-screen cache under
+`$XDG_STATE_HOME/fash/screens` (default `~/.local/state/fash/screens`),
+directory `0700`, files `0600`. Snapshots are saved while attached (throttled
+to every ~2 s) and on detach/loss, then validated by target fingerprint, attach
+key, screen size, age, magic/version, and the `session_id` returned by the
+server. A matching snapshot is displayed before the handshake finishes, and
+once attached only the missing replay delta is applied. Snapshots are never
+taken on the alternate screen, while scrolled into history, mid-escape
+sequence, or during a synchronized update. Non-TTY output never uses snapshots
+or prediction and is passed through verbatim.
+
+Local echo prediction is strictly client-side. It paints a predicted cell only
+on the normal screen with a visible cursor, only for short chunks of printable
+ASCII, and only after the remote side has echoed a non-space character for the
+current input run; it is enabled only once measured RTT exceeds ~30 ms. Enter,
+control bytes, escape sequences, paste-sized chunks, alternate screen, insert
+mode, and authoritative state resets all withdraw predictions and clear trust.
+Predicted bytes are only injected when the output stream ends at a complete
+escape-sequence boundary and no synchronized update is pending. Every painted
+cell is restored from the shadow terminal model (glyph, SGR, cursor) before any
+authoritative output, expiry, resize, or exit, so the remote stream remains the
+single source of truth.
+
+`fash attach <id_or_name>` resolves the target server-side in the same attach
+connection (protocol v2 `AttachTarget`), avoiding a separate `ListSessions`
+round trip.
 
 TLS 1.3 session tickets are stored under
 `$XDG_STATE_HOME/fash/tickets` (default `~/.local/state/fash/tickets`),
-directory `0700`, files `0600`, keyed by server name. They are consumed on use
-and replaced by fresh post-handshake tickets.
+directory `0700`, files `0600`. Tickets are keyed by a SHA-256 fingerprint of
+the trust configuration (CA certificate, client certificate/key, and server
+name), so a ticket obtained under one identity can never be resumed after the
+configuration changes. They are consumed on use and replaced by fresh
+post-handshake tickets; changing trust material simply starts with a cold
+handshake.
+
+When stdin is not a TTY, `fash` flushes any pending detach prefix, sends all
+input, and waits for quiet output: after 500 ms with no PTY activity it sends
+`Detach`, drains for 150 ms, and exits. If the remote shell exits naturally its
+exit code is propagated immediately after draining final output. Fatal initial
+attach errors (server error, protocol mismatch, QUIC connect error, or TLS
+alert) fail immediately instead of retrying.
 
 ### Creating configs that are accepted
 
@@ -245,8 +296,10 @@ The test suite includes:
   stream decoding, strict TOML/schema parsing, permission checks, TLS provider
   install), `fashd` (ring buffer wrap-around, session ID generation, daemon
   config validation/bind rules/permissions), and `fash` (client config parsing,
-  ticket store atomic persistence and permissions, detach state machine, CLI
-  parsing).
+  scoped ticket store atomic persistence and permissions, detach state machine,
+  CLI parsing, shadow terminal snapshots and mode restoration, prediction
+  safety/gating, writer overlay/restore and replay plans, private screen-cache
+  validation, reconnect/EOF helpers).
 - **Loopback integration tests** (`crates/fashd/tests/integration.rs`) using
   real OpenSSL-generated certificates and the real `quinn`/`rustls` stack:
   mTLS attach/echo and RPCs, wrong-CA and untrusted-client rejection, live
@@ -254,7 +307,10 @@ The test suite includes:
   replaying output, warm-pool replenishment and `KillSession` reaping with no
   zombies, `seq 1 500000` flood interrupted via out-of-band `UrgentSignal`,
   natural-exit final output and `SessionExited` delivery, takeover of an
-  existing session, and cross-`Transport` 0-RTT ticket persistence/acceptance.
+  existing session, cross-`Transport` 0-RTT ticket persistence/acceptance,
+  protocol v2 `AttachTarget` resolution with wrapped replay offsets, replay
+  delta deduplication, and ticket scoping that prevents a shared ticket
+  directory from bypassing CA or client-identity verification.
 
 ## Benchmark
 
@@ -294,7 +350,8 @@ fresh certificates in a temp directory (isolating TLS tickets via
   still work, at the cost of fragmented packets.
 - **`unknown field ...` when starting** — both configs reject unknown keys;
   remove typos or unsupported options.
-- **0-RTT not attempted** — the ticket directory may be missing/empty or the
-  previous connection may not have lived long enough to receive a
-  `NewSessionTicket`. Normal 1-RTT reconnects still work; a fresh ticket is
-  issued on the next successful handshake.
+- **0-RTT not attempted** — the ticket directory may be missing/empty, the
+  trust configuration (CA/client cert/key or server name) may have changed
+  since the ticket was stored, or the previous connection may not have lived
+  long enough to receive a `NewSessionTicket`. Normal 1-RTT reconnects still
+  work; a fresh ticket is issued on the next successful handshake.

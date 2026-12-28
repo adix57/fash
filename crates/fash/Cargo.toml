@@ -6,12 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+alacritty_terminal.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 fash-proto = { path = "../fash-proto" }
 libc.workspace = true
+postcard.workspace = true
 quinn.workspace = true
+ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 thiserror.workspace = true

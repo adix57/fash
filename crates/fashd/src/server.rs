@@ -218,7 +218,7 @@ async fn handle_connection(
             },
         };
 
-        match msg {
+        let attach_result = match msg {
             ClientMessage::Hello { .. } => {
                 if let Err(e) = send_msg(
                     &mut ctrl_send,
@@ -229,12 +229,14 @@ async fn handle_connection(
                     tracing::debug!("failed to send duplicate Hello error: {e}");
                     break;
                 }
+                None
             }
             ClientMessage::Ping(nonce) => {
                 if let Err(e) = send_msg(&mut ctrl_send, &ServerMessage::Pong(nonce)).await {
                     tracing::debug!("failed to send Pong: {e}");
                     break;
                 }
+                None
             }
             ClientMessage::ListSessions => {
                 let sessions = manager.list().await;
@@ -244,10 +246,10 @@ async fn handle_connection(
                     tracing::debug!("failed to send SessionList: {e}");
                     break;
                 }
+                None
             }
-            ClientMessage::KillSession(target) => match manager.kill_session(&target).await {
-                Ok(()) => {}
-                Err(e) => {
+            ClientMessage::KillSession(target) => {
+                if let Err(e) = manager.kill_session(&target).await {
                     if let Err(send_err) =
                         send_msg(&mut ctrl_send, &ServerMessage::Error(e.to_string())).await
                     {
@@ -255,58 +257,16 @@ async fn handle_connection(
                         break;
                     }
                 }
-            },
+                None
+            }
             ClientMessage::AttachOrCreate {
                 session_id,
                 name,
                 cols,
                 rows,
-            } => {
-                let session = match manager.attach_or_create(session_id, name, cols, rows).await {
-                    Ok(session) => session,
-                    Err(e) => {
-                        if let Err(send_err) =
-                            send_msg(&mut ctrl_send, &ServerMessage::Error(e.to_string())).await
-                        {
-                            tracing::debug!("failed to send attach error: {send_err}");
-                            break;
-                        }
-                        continue;
-                    }
-                };
-
-                let attachment_id = manager.next_attachment_id();
-                let (replay_bytes, attach_rx, attach_cancel) = session.attach(attachment_id);
-
-                if let Err(e) = send_msg(
-                    &mut ctrl_send,
-                    &ServerMessage::Attached {
-                        session_id: session.id().to_string(),
-                        replay_bytes,
-                    },
-                )
-                .await
-                {
-                    tracing::debug!("failed to send Attached: {e}");
-                    session.detach(attachment_id);
-                    attach_cancel.cancel();
-                    break;
-                }
-
-                run_attached(AttachedContext {
-                    connection: connection.clone(),
-                    ctrl_send,
-                    ctrl_rx,
-                    manager: manager.clone(),
-                    session,
-                    attachment_id,
-                    attach_rx,
-                    attach_cancel,
-                    shutdown: &shutdown,
-                })
-                .await;
-                reader_task.abort();
-                return Ok(());
+            } => Some(manager.attach_or_create(session_id, name, cols, rows).await),
+            ClientMessage::AttachTarget { target, cols, rows } => {
+                Some(manager.attach_target(&target, cols, rows).await)
             }
             ClientMessage::Resize { .. }
             | ClientMessage::UrgentSignal(_)
@@ -320,8 +280,59 @@ async fn handle_connection(
                     tracing::debug!("failed to send not-attached error: {e}");
                     break;
                 }
+                None
             }
+        };
+
+        let Some(attach_result) = attach_result else {
+            continue;
+        };
+        let session = match attach_result {
+            Ok(session) => session,
+            Err(e) => {
+                if let Err(send_err) =
+                    send_msg(&mut ctrl_send, &ServerMessage::Error(e.to_string())).await
+                {
+                    tracing::debug!("failed to send attach error: {send_err}");
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let attachment_id = manager.next_attachment_id();
+        let (replay_bytes, replay_end, attach_rx, attach_cancel) = session.attach(attachment_id);
+
+        if let Err(e) = send_msg(
+            &mut ctrl_send,
+            &ServerMessage::Attached {
+                session_id: session.id().to_string(),
+                replay_bytes,
+                replay_end,
+            },
+        )
+        .await
+        {
+            tracing::debug!("failed to send Attached: {e}");
+            session.detach(attachment_id);
+            attach_cancel.cancel();
+            break;
         }
+
+        run_attached(AttachedContext {
+            connection: connection.clone(),
+            ctrl_send,
+            ctrl_rx,
+            manager: manager.clone(),
+            session,
+            attachment_id,
+            attach_rx,
+            attach_cancel,
+            shutdown: &shutdown,
+        })
+        .await;
+        reader_task.abort();
+        return Ok(());
     }
 
     reader_task.abort();
@@ -528,7 +539,8 @@ async fn run_attached(ctx: AttachedContext<'_>) {
                                 }
                             }
                         }
-                        ClientMessage::AttachOrCreate { .. } => {
+                        ClientMessage::AttachOrCreate { .. }
+                        | ClientMessage::AttachTarget { .. } => {
                             if send_msg(
                                 &mut ctrl_send,
                                 &ServerMessage::Error("already attached".to_string()),

@@ -386,6 +386,26 @@ impl SessionManager {
         Ok(session)
     }
 
+    /// Attach to an existing session resolved by exact id or latest name.
+    pub async fn attach_target(
+        &self,
+        target: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Arc<Session>, ManagerError> {
+        let session = self
+            .resolve_target(target)
+            .ok_or_else(|| ManagerError::NotFound(target.to_string()))?;
+        if session.is_exited() {
+            return Err(ManagerError::NotFound(target.to_string()));
+        }
+        if let Err(e) = session.resize(cols, rows) {
+            tracing::debug!("resize on attach failed: {e}");
+        }
+        session.mark_recent(self.next_activation_seq());
+        Ok(session)
+    }
+
     pub async fn list(&self) -> Vec<SessionInfo> {
         let sessions: Vec<Arc<Session>> = {
             let map = read(&self.sessions);

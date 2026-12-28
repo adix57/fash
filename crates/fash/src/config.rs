@@ -84,6 +84,9 @@ pub struct Target {
     /// Persistent ticket store directory. Callers/tests may override this;
     /// normally `~/.local/state/fash/tickets`.
     pub tickets_dir: PathBuf,
+    /// Private instant-screen cache directory. Normally
+    /// `~/.local/state/fash/screens`.
+    pub screens_dir: PathBuf,
 }
 
 /// Default client config path: `~/.config/fash/config.toml`.
@@ -102,6 +105,18 @@ pub fn default_tickets_dir() -> Result<PathBuf, ConfigError> {
         .join("state")
         .join("fash")
         .join("tickets"))
+}
+
+/// Default private instant-screen cache directory, honoring `XDG_STATE_HOME`.
+pub fn default_screens_dir() -> Result<PathBuf, ConfigError> {
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(state).join("fash").join("screens"));
+    }
+    Ok(home_dir()?
+        .join(".local")
+        .join("state")
+        .join("fash")
+        .join("screens"))
 }
 
 fn home_dir() -> Result<PathBuf, ConfigError> {
@@ -284,6 +299,7 @@ impl ClientConfig {
             client_key,
             detach_key,
             tickets_dir: default_tickets_dir()?,
+            screens_dir: default_screens_dir()?,
         })
     }
 
@@ -333,6 +349,7 @@ impl ClientConfig {
             client_key,
             detach_key,
             tickets_dir: default_tickets_dir()?,
+            screens_dir: default_screens_dir()?,
         })
     }
 

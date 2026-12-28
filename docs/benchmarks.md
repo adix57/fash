@@ -1,7 +1,9 @@
 # Benchmarks: fash vs OpenSSH
 
-Measurements taken on **2026-12-28** against commit `d56d7cf`, over a real
-Tailscale path:
+The transport and interactive baselines in sections 1–4 were measured on
+**2026-12-28** against commit `d56d7cf`, over a real Tailscale path. Section 5
+covers the protocol-v2 client UX changes (cached instant screen, replay
+deduplication, and client-side rendering) measured on the final tree.
 
 - Client: workspace container (`100.101.31.30`)
 - Server: `oxastra` (`100.119.117.48`)
@@ -86,6 +88,43 @@ non-PTY SSH download over the same path measured only ~0.055 MB/s. The
 absolute numbers reflect the Tailscale path; the relative comparison is
 what matters here.
 
+## 5. Protocol-v2 client UX
+
+### Loopback (local `scripts/bench.sh`)
+
+Measured with the release binaries after the v2/UX changes:
+
+| Benchmark | Result |
+|---|---:|
+| Cold `fash ls` (no cached ticket) | 6.04 ms |
+| Warm `fash ls` (20 runs) | 6.57 ms avg (min 5.05, max 7.51) |
+| Attach + exit (5 runs) | 49.35 ms avg (min 9.16, max 166.60) |
+| `seq 1 100000` output | 0.058 s (~1.73M lines/s, ~9.72 MiB/s) |
+
+### Real Tailscale path: cached instant attach
+
+Measured against the upgraded protocol-v2 `fashd` on `oxastra` from ten fresh
+client processes. Each run spawned `fash attach <name>` in a new PTY and timed
+the first appearance of a marker that exists only in the validated cached
+screen snapshot, before the QUIC handshake completed:
+
+| Metric (10 samples) | Median | Range |
+|---|---:|---:|
+| Time to paint cached screen | **1.78 ms** | 1.36–2.30 ms |
+
+The background handshake using the persisted scoped TLS ticket still connected
+with 0-RTT accepted on the same path. For comparison, the warm `fash ls`
+median on a ten-sample noisier run was 410.8 ms, matching the 30-sample
+pre-v2 baseline (404.5 ms); absolute network timings remain dominated by
+Tailscale jitter.
+
+End-to-end validation on the same remote host also covered detach/reattach,
+private screen-cache files (`0700` dir / `0600` files), replay offset
+deduplication, queued input across a simulated link outage, 0-RTT reconnect,
+piped exit-code propagation and EOF idle detach, and fast-fail rejection for
+wrong CA, wrong client certificate, and wrong server name while sharing the
+ticket directory.
+
 ## Summary
 
 | Benchmark | Result |
@@ -94,3 +133,5 @@ what matters here.
 | Fresh interactive session | fash ~4.2–7.4× faster depending on SSH shell |
 | Interactive RTT | fash 33% lower median (40.0 ms vs 60.2 ms) |
 | Bulk output (`seq 1 500000`) | fash ~17% higher mean throughput, both path-limited |
+| Cached-screen attach (v2, real path) | 1.78 ms median to first painted screen |
+| Loopback throughput (v2) | ~1.73M lines/s (`seq 1 100000`, 0.058 s) |

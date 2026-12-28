@@ -94,6 +94,61 @@ async fn rejects_wrong_ca_and_untrusted_client() -> Result<()> {
 }
 
 #[tokio::test]
+async fn persisted_tickets_do_not_bypass_trust_configuration() -> Result<()> {
+    let mut server = TestServer::start(0, 4).await?;
+    let other = tempfile::tempdir()?;
+    let other_certs = other.path().join("certs");
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("scripts")
+        .join("gen-certs.sh");
+    let output = std::process::Command::new("bash")
+        .arg(&script)
+        .arg(&other_certs)
+        .arg("IP:127.0.0.1")
+        .output()?;
+    assert!(output.status.success());
+
+    // Obtain and persist a valid ticket under the shared ticket directory.
+    let good_target = server.target("shared-tickets");
+    let good = Transport::new(good_target).await?;
+    let mut attached = good.open_attach(None, Some("trust"), 80, 24).await?;
+    let store = good.ticket_store().clone();
+    assert!(
+        wait_for(Duration::from_secs(5), || async {
+            store.has_ticket("127.0.0.1")
+        })
+        .await,
+        "client did not persist a ticket"
+    );
+
+    // A config with a different CA must not see or resume the ticket.
+    let wrong_ca = Transport::new(server.target_with_certs(&other_certs, "shared-tickets")).await?;
+    assert!(!wrong_ca.ticket_store().has_ticket("127.0.0.1"));
+    let result = tokio::time::timeout(Duration::from_secs(5), wrong_ca.list_sessions())
+        .await
+        .context("wrong CA handshake should not hang")?;
+    assert!(result.is_err(), "wrong CA must be rejected");
+
+    // Same server CA but a different client identity must also miss the ticket
+    // and fail the server's WebPkiClientVerifier.
+    let mut mixed_target = server.target("shared-tickets");
+    mixed_target.client_cert = other_certs.join("client.crt");
+    mixed_target.client_key = other_certs.join("client.key");
+    let mixed = Transport::new(mixed_target).await?;
+    assert!(!mixed.ticket_store().has_ticket("127.0.0.1"));
+    let result = tokio::time::timeout(Duration::from_secs(5), mixed.list_sessions())
+        .await
+        .context("wrong client cert handshake should not hang")?;
+    assert!(result.is_err(), "wrong client certificate must be rejected");
+
+    detach_and_close(&mut attached).await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_resize_updates_stty_size() -> Result<()> {
     let mut server = TestServer::start(0, 4).await?;
     let transport = Transport::new(server.target("tickets")).await?;
@@ -195,6 +250,114 @@ async fn detach_reattach_preserves_env_and_replays_output() -> Result<()> {
     assert!(err.downcast_ref::<ServerError>().is_some());
 
     detach_and_close(&mut session2).await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn attach_target_resolves_without_listing_and_replay_offsets_wrap() -> Result<()> {
+    let mut server = TestServer::start_with(0, 4, 1024).await?;
+    let transport = Transport::new(server.target("tickets")).await?;
+
+    let mut first = transport.open_attach(None, Some("alpha"), 80, 24).await?;
+    let id = first.session_id.clone();
+    assert!(first.replay_end >= first.replay_bytes.len() as u64);
+    let initial_end = first.replay_end;
+    send_and_expect(
+        &mut first,
+        "printf 'ALPHA_%s\\n' \"$((3*3))\"",
+        "ALPHA_9",
+        T,
+    )
+    .await?;
+    // Produce more than the tiny 1 KiB replay ring.
+    send_and_expect(
+        &mut first,
+        "yes 0123456789 | head -n 250; echo ENDMARK",
+        "ENDMARK",
+        T,
+    )
+    .await?;
+    detach_and_close(&mut first).await;
+
+    // Attach by name is resolved server-side in a single connection; it never
+    // creates a session and points at the same exact session.
+    let mut by_name = transport.open_attach_target("alpha", 80, 24).await?;
+    assert_eq!(by_name.session_id, id);
+    assert_eq!(by_name.replay_bytes.len(), 1024);
+    assert!(by_name.replay_end > initial_end);
+    assert!(by_name.replay_end as usize >= by_name.replay_bytes.len());
+    assert!(contains(&by_name.replay_bytes, b"ENDMARK"));
+    detach_and_close(&mut by_name).await;
+
+    // Attach by exact id also works through AttachTarget.
+    let mut by_id = transport.open_attach_target(&id, 80, 24).await?;
+    assert_eq!(by_id.session_id, id);
+    assert!(by_id.replay_end >= by_name.replay_end);
+    detach_and_close(&mut by_id).await;
+
+    // Unknown targets are application errors and never create sessions.
+    let err = transport
+        .open_attach_target("missing-name", 80, 24)
+        .await
+        .err()
+        .context("missing target must error")?;
+    assert!(err.downcast_ref::<ServerError>().is_some());
+    assert_eq!(transport.list_sessions().await?.len(), 1);
+
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconnect_replay_plan_dedups_consumed_output() -> Result<()> {
+    use fash::writer::{plan_replay, ReplayPlan};
+
+    let mut server = TestServer::start(0, 4).await?;
+    let transport = Transport::new(server.target("tickets")).await?;
+    let mut first = transport.open_attach(None, Some("dedup"), 80, 24).await?;
+    let id = first.session_id.clone();
+    let mut consumed = first.replay_end;
+
+    let out = send_and_expect(
+        &mut first,
+        "printf 'DEDUP_%s\\n' \"$((6*7))\"",
+        "DEDUP_42",
+        T,
+    )
+    .await?;
+    consumed = consumed.saturating_add(out.len() as u64);
+    detach_and_close(&mut first).await;
+
+    let mut second = transport.open_attach(Some(&id), None, 80, 24).await?;
+    assert!(second.replay_end >= consumed);
+    assert!(second.replay_bytes.len() as u64 <= second.replay_end);
+    match plan_replay(consumed, second.replay_end, second.replay_bytes.len()) {
+        ReplayPlan::Empty => assert_eq!(second.replay_end, consumed),
+        ReplayPlan::Delta { start, end } => {
+            let start_offset = second.replay_end - second.replay_bytes.len() as u64;
+            assert!(consumed >= start_offset);
+            assert_eq!(
+                start,
+                usize::try_from(consumed - start_offset).context("delta start offset")?
+            );
+            assert_eq!(end, second.replay_bytes.len());
+        }
+        ReplayPlan::Full => anyhow::bail!(
+            "small replay ring unexpectedly forced a full replay (consumed={consumed}, end={}, len={})",
+            second.replay_end,
+            second.replay_bytes.len()
+        ),
+    }
+
+    send_and_expect(
+        &mut second,
+        "printf 'AFTER_%s\\n' \"$((1+2))\"",
+        "AFTER_3",
+        T,
+    )
+    .await?;
+    detach_and_close(&mut second).await;
     server.shutdown().await;
     Ok(())
 }

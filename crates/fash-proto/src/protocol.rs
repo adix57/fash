@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol version carried in [`ClientMessage::Hello`].
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// ALPN protocol identifier used by QUIC/TLS.
-pub const ALPN_PROTOCOL: &[u8] = b"fash/1";
+pub const ALPN_PROTOCOL: &[u8] = b"fash/2";
 
 /// Maximum payload size of a single control frame (16 MiB).
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -61,6 +61,13 @@ pub enum ClientMessage {
         cols: u16,
         rows: u16,
     },
+    /// Attach to an existing session resolved by exact id or latest name.
+    /// Unlike `AttachOrCreate` this never creates a session.
+    AttachTarget {
+        target: String,
+        cols: u16,
+        rows: u16,
+    },
     Resize {
         cols: u16,
         rows: u16,
@@ -79,6 +86,10 @@ pub enum ServerMessage {
     Attached {
         session_id: String,
         replay_bytes: Vec<u8>,
+        /// Total number of raw PTY output bytes produced by this session so
+        /// far. `replay_bytes` covers `[replay_end - len, replay_end)`, which
+        /// lets reconnecting clients skip bytes they have already consumed.
+        replay_end: u64,
     },
     SessionExited(i32),
     Error(String),

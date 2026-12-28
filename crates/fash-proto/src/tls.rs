@@ -28,9 +28,15 @@ pub fn install_crypto_provider() -> Result<(), ProtoError> {
         return Ok(());
     }
     #[allow(deprecated)]
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| ProtoError::Tls("failed to install ring crypto provider".into()))
+    match rustls::crypto::ring::default_provider().install_default() {
+        Ok(()) => Ok(()),
+        // Another thread may have installed the same provider between the
+        // fast-path check above and this call.
+        Err(_) if rustls::crypto::CryptoProvider::get_default().is_some() => Ok(()),
+        Err(_) => Err(ProtoError::Tls(
+            "failed to install ring crypto provider".into(),
+        )),
+    }
 }
 
 /// Load all certificates from a PEM file.

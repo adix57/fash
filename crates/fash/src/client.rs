@@ -1,6 +1,7 @@
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use fash_proto::{
@@ -12,12 +13,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::cache::{self, CachedScreen, ScreenCache};
 use crate::config::Target;
 use crate::term::{self, DetachMachine, RawModeGuard};
 use crate::tickets::PersistentTicketStore;
+use crate::writer::{plan_replay, ReplayPlan, ScreenWriter};
 
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const MAX_IDLE: Duration = Duration::from_secs(30);
+/// How long a piped/non-TTY session may stay quiet after stdin EOF before the
+/// client detaches. Activity (including live output) refreshes this deadline.
+const EOF_IDLE_GRACE: Duration = Duration::from_millis(500);
+/// Bounded drain after sending Detach during piped-session teardown.
+const DETACH_DRAIN_GRACE: Duration = Duration::from_millis(150);
+/// How often an active interactive session persists its screen snapshot.
+const SCREEN_CACHE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Application-level error returned by the server in a `ServerMessage::Error`
 /// frame. Distinguished from transport errors so reconnection can stop
@@ -33,6 +43,8 @@ pub struct AttachedSession {
     pub connection: Connection,
     pub session_id: String,
     pub replay_bytes: Vec<u8>,
+    /// Session output offset just past `replay_bytes`.
+    pub replay_end: u64,
     pub control_send: SendStream,
     pub control_recv: RecvStream,
     pub data_send: SendStream,
@@ -72,6 +84,7 @@ impl AttachedSession {
 /// Connected transport to one fashd target. Holds the UDP endpoint and
 /// persistent ticket store so reconnects reuse the same socket and can use
 /// 0-RTT.
+#[derive(Clone)]
 pub struct Transport {
     target: Target,
     remote_addr: SocketAddr,
@@ -83,7 +96,8 @@ impl Transport {
     pub async fn new(target: Target) -> Result<Self> {
         install_crypto_provider().context("initialise TLS crypto provider")?;
         let remote_addr = resolve_target(&target).await?;
-        let store = PersistentTicketStore::open(target.tickets_dir.clone())
+        let scope = ticket_scope(&target).context("compute TLS ticket scope")?;
+        let store = PersistentTicketStore::open_scoped(target.tickets_dir.clone(), scope)
             .context("open persistent ticket store")?;
         let client_config = fash_proto::build_client_config(
             &target.ca_cert,
@@ -269,17 +283,38 @@ impl Transport {
     ) -> Result<AttachedSession> {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        let msg = ClientMessage::AttachOrCreate {
+            session_id: session_id.map(str::to_string),
+            name: name.map(str::to_string),
+            cols,
+            rows,
+        };
+        self.open_attach_request(msg).await
+    }
+
+    /// Attach to an existing session resolved by exact id or latest name.
+    /// The server resolves the target in a single connection/round trip and
+    /// never creates a session.
+    pub async fn open_attach_target(
+        &self,
+        target: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<AttachedSession> {
+        let msg = ClientMessage::AttachTarget {
+            target: target.to_string(),
+            cols: cols.max(1),
+            rows: rows.max(1),
+        };
+        self.open_attach_request(msg).await
+    }
+
+    async fn open_attach_request(&self, attach_msg: ClientMessage) -> Result<AttachedSession> {
         let mut retried = false;
         loop {
             let (conn, zero_rtt) = self.open_connection().await?;
             let early = zero_rtt.is_some();
 
-            let attach_msg = ClientMessage::AttachOrCreate {
-                session_id: session_id.map(str::to_string),
-                name: name.map(str::to_string),
-                cols,
-                rows,
-            };
             let hello = ClientMessage::Hello {
                 version: PROTOCOL_VERSION,
                 client: client_ident(),
@@ -328,11 +363,13 @@ impl Transport {
                 Some(ServerMessage::Attached {
                     session_id,
                     replay_bytes,
+                    replay_end,
                 }) => {
                     return Ok(AttachedSession {
                         connection: conn,
                         session_id,
                         replay_bytes,
+                        replay_end,
                         control_send: ctrl_send,
                         control_recv: ctrl_recv,
                         data_send,
@@ -375,6 +412,30 @@ fn next_nonce() -> u64 {
     nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// Bind persisted TLS 1.3 tickets to the exact trust configuration that
+/// obtained them: CA, client identity, and server name. A ticket issued under
+/// one CA/client must never be resumable when the configuration changes.
+fn ticket_scope(target: &Target) -> Result<String> {
+    use ring::digest::{Context, SHA256};
+
+    let mut ctx = Context::new(&SHA256);
+    ctx.update(target.server_name.as_bytes());
+    ctx.update(&[0]);
+    for path in [&target.ca_cert, &target.client_cert, &target.client_key] {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("read TLS material {}", path.display()))?;
+        ctx.update(&(bytes.len() as u64).to_be_bytes());
+        ctx.update(&bytes);
+    }
+    let digest = ctx.finish();
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
 async fn resolve_target(target: &Target) -> Result<SocketAddr> {
     if let Ok(ip) = target.address.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, target.port));
@@ -394,36 +455,16 @@ async fn resolve_target(target: &Target) -> Result<SocketAddr> {
     first.ok_or_else(|| anyhow!("{} resolved to no addresses", target.address))
 }
 
-async fn write_stdout(data: &[u8]) -> Result<()> {
-    if data.is_empty() {
-        return Ok(());
-    }
-    let mut out = tokio::io::stdout();
-    out.write_all(data).await.context("write to stdout")?;
-    out.flush().await.context("flush stdout")?;
-    Ok(())
-}
-
-fn spawn_output_task(mut recv: RecvStream) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut out = tokio::io::stdout();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match recv.read(&mut buf).await {
-                Ok(Some(n)) if n > 0 => {
-                    if out.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                    if out.flush().await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Some(0)) => continue,
-                Ok(Some(_)) | Ok(None) => break,
-                Err(_) => break,
-            }
-        }
-    })
+/// What the initial attach should do. Reconnects always target the exact
+/// session id returned by the first successful attach.
+#[derive(Debug, Clone)]
+pub enum AttachRequest {
+    /// Attach to the most recent live session or create one.
+    Default,
+    /// Create a new named session and attach to it.
+    New(String),
+    /// Attach to an existing session resolved by exact id or latest name.
+    Target(String),
 }
 
 struct LiveHandles {
@@ -431,7 +472,8 @@ struct LiveHandles {
     control_tx: mpsc::UnboundedSender<ClientMessage>,
     data_tx: mpsc::UnboundedSender<Vec<u8>>,
     server_rx: mpsc::Receiver<ServerMessage>,
-    output_task: JoinHandle<()>,
+    output_rx: mpsc::Receiver<Vec<u8>>,
+    output_reader: JoinHandle<()>,
     control_writer: JoinHandle<()>,
     data_writer: JoinHandle<()>,
     control_reader: JoinHandle<()>,
@@ -439,10 +481,21 @@ struct LiveHandles {
 
 impl LiveHandles {
     fn abort_all(&self) {
-        self.output_task.abort();
+        self.output_reader.abort();
         self.control_writer.abort();
         self.data_writer.abort();
         self.control_reader.abort();
+    }
+
+    fn close(&self, reason: &'static [u8]) {
+        self.abort_all();
+        self.connection.close(VarInt::from_u32(0), reason);
+    }
+}
+
+impl Drop for LiveHandles {
+    fn drop(&mut self) {
+        self.abort_all();
     }
 }
 
@@ -456,7 +509,22 @@ fn spawn_live_session(session: AttachedSession) -> LiveHandles {
         ..
     } = session;
 
-    let output_task = spawn_output_task(data_recv);
+    let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(128);
+    let output_reader = tokio::spawn(async move {
+        let mut recv = data_recv;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match recv.read(&mut buf).await {
+                Ok(Some(n)) if n > 0 => {
+                    if output_tx.send(buf[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(0)) => continue,
+                Ok(Some(_)) | Ok(None) | Err(_) => break,
+            }
+        }
+    });
 
     let (control_tx, mut control_out_rx) = mpsc::unbounded_channel::<ClientMessage>();
     let control_writer = tokio::spawn(async move {
@@ -505,7 +573,8 @@ fn spawn_live_session(session: AttachedSession) -> LiveHandles {
         control_tx,
         data_tx,
         server_rx,
-        output_task,
+        output_rx,
+        output_reader,
         control_writer,
         data_writer,
         control_reader,
@@ -543,36 +612,220 @@ impl Drop for AbortOnDrop {
 
 enum LiveEnd {
     Detached,
+    EofDetached,
     Exited(i32),
     Lost,
 }
 
+fn cache_preload_keys(request: &AttachRequest) -> Vec<String> {
+    match request {
+        AttachRequest::Default => vec!["default".to_string()],
+        AttachRequest::New(_) => Vec::new(),
+        AttachRequest::Target(target) => {
+            vec![format!("target:{target}"), format!("session:{target}")]
+        }
+    }
+}
+
+fn cache_save_keys(request: &AttachRequest, session_id: &str) -> Vec<String> {
+    let session_key = format!("session:{session_id}");
+    match request {
+        AttachRequest::Default => vec!["default".to_string(), session_key],
+        AttachRequest::New(name) => vec![format!("target:{name}"), session_key],
+        AttachRequest::Target(target) => vec![format!("target:{target}"), session_key],
+    }
+}
+
+fn load_cached_screen(
+    cache: &ScreenCache,
+    target_fp: &str,
+    keys: &[String],
+    cols: u16,
+    rows: u16,
+) -> Option<CachedScreen> {
+    for key in keys {
+        if let Some(cached) = cache.load(target_fp, key, cols, rows) {
+            return Some(cached);
+        }
+    }
+    None
+}
+
+fn save_screen_cache(
+    cache: &ScreenCache,
+    target_fp: &str,
+    keys: &[String],
+    snapshot: &CachedScreen,
+) {
+    if keys.is_empty() {
+        return;
+    }
+    if let Err(e) = cache.save_keys(target_fp, keys, snapshot) {
+        tracing::debug!("failed to save screen cache: {e}");
+    }
+}
+
+struct CacheContext<'a> {
+    cache: &'a ScreenCache,
+    target_fp: &'a str,
+    request: &'a AttachRequest,
+}
+
+impl CacheContext<'_> {
+    fn save<W: Write>(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+        stream_offset: u64,
+        writer: &ScreenWriter<W>,
+    ) {
+        let Some(screen_ansi) = writer.render_snapshot() else {
+            return;
+        };
+        let snapshot = CachedScreen {
+            session_id: session_id.to_string(),
+            cols,
+            rows,
+            stream_offset,
+            screen_ansi,
+        };
+        let keys = cache_save_keys(self.request, session_id);
+        save_screen_cache(self.cache, self.target_fp, &keys, &snapshot);
+    }
+}
+
+enum QueueOutcome {
+    Continue,
+    Detach,
+    Eof,
+}
+
+/// Queue input while disconnected. Detach sequences return immediately; EOF
+/// is reported separately so piped non-interactive input is still delivered.
+fn queue_disconnected_input(
+    maybe: Option<Vec<u8>>,
+    machine: &mut DetachMachine,
+    pending_data: &mut Vec<Vec<u8>>,
+    pending_urgent: &mut Vec<SignalKind>,
+) -> QueueOutcome {
+    match maybe {
+        None => QueueOutcome::Eof,
+        Some(bytes) if bytes.is_empty() => {
+            let mut data = Vec::new();
+            machine.flush_pending(&mut data);
+            if !data.is_empty() {
+                pending_data.push(data);
+            }
+            QueueOutcome::Eof
+        }
+        Some(bytes) => {
+            let mut data = Vec::new();
+            let mut urgent = Vec::new();
+            let detach = machine.process(&bytes, &mut data, &mut urgent);
+            if !data.is_empty() {
+                pending_data.push(data);
+            }
+            pending_urgent.extend(urgent);
+            if detach {
+                QueueOutcome::Detach
+            } else {
+                QueueOutcome::Continue
+            }
+        }
+    }
+}
+
+fn sync_disconnected_size<W: Write>(
+    writer: &mut ScreenWriter<W>,
+    cols: &mut u16,
+    rows: &mut u16,
+    preloaded: &mut Option<CachedScreen>,
+) -> Result<()> {
+    let (c, r) = term::terminal_size();
+    if (c, r) != (*cols, *rows) {
+        *cols = c;
+        *rows = r;
+        writer.resize(c, r).context("resize terminal state")?;
+        // A cached snapshot rendered at the old dimensions must not be
+        // patched with a delta at the new size.
+        *preloaded = None;
+    }
+    Ok(())
+}
+
+async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn is_fatal_attach_error(err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<ServerError>().is_some()
+        || err.downcast_ref::<fash_proto::ProtoError>().is_some()
+        || err.downcast_ref::<quinn::ConnectError>().is_some()
+    {
+        return true;
+    }
+    match err.downcast_ref::<quinn::ConnectionError>() {
+        Some(quinn::ConnectionError::VersionMismatch) => true,
+        Some(quinn::ConnectionError::TransportError(transport)) => {
+            let code = u64::from(transport.code);
+            (0x100..0x200).contains(&code)
+        }
+        Some(quinn::ConnectionError::ConnectionClosed(close)) => {
+            let code = u64::from(close.error_code);
+            (0x100..0x200).contains(&code)
+        }
+        _ => false,
+    }
+}
+
+fn apply_reconnect_replay<W: Write>(
+    writer: &mut ScreenWriter<W>,
+    replay_bytes: &[u8],
+    replay_end: u64,
+    consumed_offset: &mut u64,
+) -> Result<()> {
+    let now = Instant::now();
+    match plan_replay(*consumed_offset, replay_end, replay_bytes.len()) {
+        ReplayPlan::Empty => {}
+        ReplayPlan::Delta { start, end } => {
+            writer
+                .write_authoritative(&replay_bytes[start..end], now)
+                .context("render reconnect replay delta")?;
+        }
+        ReplayPlan::Full => {
+            writer
+                .resume_full_replay(replay_bytes, now)
+                .context("render full replay after reconnect")?;
+        }
+    }
+    writer
+        .clear_prediction()
+        .context("reset prediction after reconnect")?;
+    *consumed_offset = replay_end;
+    Ok(())
+}
+
 /// Attach interactively to a remote session (or create one), using the local
-/// terminal in raw mode. Handles SIGWINCH -> Resize, the detach sequence,
-/// output flooding via independent tasks, and silent auto-reconnect with
-/// exponential backoff (250 ms -> 4 s, jittered) to the same session ID.
+/// terminal in raw mode. Enters raw mode and starts capturing/queueing input
+/// before the network handshake, displays a validated cached screen
+/// immediately when available, handles SIGWINCH -> Resize, the detach
+/// sequence, output flooding through a serialized writer, and silent
+/// auto-reconnect with exact replay-offset deduplication and exponential
+/// backoff (250 ms -> 4 s, jittered).
 ///
 /// Returns the local exit code: 0 on detach or clean exit, or the remote
 /// session's exit code when the child process exits.
-pub async fn attach_interactive(
-    transport: &Transport,
-    session_id: Option<&str>,
-    name: Option<&str>,
-) -> Result<i32> {
+pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -> Result<i32> {
     let detach_key = transport.target().detach_key;
-    let (mut cols, mut rows) = term::terminal_size();
-    let initial = transport
-        .open_attach(session_id, name, cols, rows)
-        .await
-        .context("attach to session")?;
     let raw_guard = RawModeGuard::enter()?;
-    if raw_guard.is_active() {
-        let (c, r) = term::terminal_size();
-        cols = c;
-        rows = r;
-    }
-
-    let current_session_id = initial.session_id.clone();
+    let interactive = raw_guard.is_active();
+    let (mut cols, mut rows) = term::terminal_size();
 
     let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
     let stdin_task = tokio::spawn(async move {
@@ -598,74 +851,233 @@ pub async fn attach_interactive(
     });
     let _stdin_guard = AbortOnDrop(stdin_task);
 
+    let mut writer = ScreenWriter::new(io::stdout(), cols, rows, interactive);
+    let target_fp = cache::target_fingerprint(transport.target());
+    let screen_cache = ScreenCache::new(transport.target().screens_dir.clone());
+    let cache_ctx = CacheContext {
+        cache: &screen_cache,
+        target_fp: &target_fp,
+        request: &request,
+    };
+    let preload_keys = cache_preload_keys(&request);
+    let mut preloaded = if interactive && !preload_keys.is_empty() {
+        load_cached_screen(&screen_cache, &target_fp, &preload_keys, cols, rows)
+    } else {
+        None
+    };
+    if let Some(cached) = &preloaded {
+        if let Err(e) = writer.show_cached(&cached.screen_ansi) {
+            tracing::debug!("failed to display cached screen: {e}");
+            preloaded = None;
+        }
+    }
+
     let mut sigwinch = term::window_change_signal().ok();
     let mut machine = DetachMachine::new(detach_key);
     let mut pending_data: Vec<Vec<u8>> = Vec::new();
     let mut pending_urgent: Vec<SignalKind> = Vec::new();
-    let mut current: Option<AttachedSession> = Some(initial);
+    let mut current_session_id: Option<String> = None;
+    let mut consumed_offset: u64 = 0;
+    let mut input_eof = false;
+    let mut eof_idle_deadline: Option<Instant> = None;
+    let mut cache_dirty = false;
+    let mut cache_deadline: Option<Instant> = None;
+    let mut delay = Duration::from_millis(250);
 
-    loop {
-        let session = match current.take() {
-            Some(session) => session,
-            None => {
-                let mut delay = Duration::from_millis(250);
-                loop {
-                    let (c, r) = term::terminal_size();
-                    cols = c;
-                    rows = r;
-                    match transport
-                        .open_attach(Some(&current_session_id), None, cols, rows)
-                        .await
-                    {
-                        Ok(session) => break session,
-                        Err(e) => {
-                            if e.downcast_ref::<ServerError>().is_some() {
-                                return Err(e);
+    'outer: loop {
+        let (attached, resize_after_attach) = loop {
+            let attempt_cols = cols;
+            let attempt_rows = rows;
+            let attempt_session_id = current_session_id.clone();
+            let attempt_request = request.clone();
+            let attempt = async move {
+                match attempt_session_id.as_deref() {
+                    Some(id) => {
+                        transport
+                            .open_attach(Some(id), None, attempt_cols, attempt_rows)
+                            .await
+                    }
+                    None => match &attempt_request {
+                        AttachRequest::Default => {
+                            transport
+                                .open_attach(None, None, attempt_cols, attempt_rows)
+                                .await
+                        }
+                        AttachRequest::New(name) => {
+                            transport
+                                .open_attach(None, Some(name), attempt_cols, attempt_rows)
+                                .await
+                        }
+                        AttachRequest::Target(target) => {
+                            transport
+                                .open_attach_target(target, attempt_cols, attempt_rows)
+                                .await
+                        }
+                    },
+                }
+            };
+            tokio::pin!(attempt);
+
+            let attempt_result = loop {
+                tokio::select! {
+                    result = &mut attempt => break result,
+                    maybe_input = input_rx.recv(), if !input_eof => {
+                        match queue_disconnected_input(
+                            maybe_input,
+                            &mut machine,
+                            &mut pending_data,
+                            &mut pending_urgent,
+                        ) {
+                            QueueOutcome::Continue => {}
+                            QueueOutcome::Detach => return Ok(0),
+                            QueueOutcome::Eof => {
+                                if interactive {
+                                    return Ok(0);
+                                }
+                                // Piped input may be empty; still connect so
+                                // configuration/TLS errors surface and the
+                                // attach teardown path runs.
+                                input_eof = true;
                             }
-                            tracing::debug!("reconnect attempt failed: {e:#}");
-                            let deadline = tokio::time::Instant::now() + jittered_delay(delay);
-                            loop {
-                                tokio::select! {
-                                    _ = tokio::time::sleep_until(deadline) => break,
-                                    maybe = input_rx.recv() => match maybe {
-                                        Some(bytes) if bytes.is_empty() => return Ok(0),
-                                        Some(bytes) => {
-                                            let mut data = Vec::new();
-                                            let mut urgent = Vec::new();
-                                            if machine.process(&bytes, &mut data, &mut urgent) {
-                                                return Ok(0);
-                                            }
-                                            if !data.is_empty() {
-                                                pending_data.push(data);
-                                            }
-                                            pending_urgent.extend(urgent);
+                        }
+                    }
+                    _ = wait_sigwinch(&mut sigwinch) => {
+                        sync_disconnected_size(
+                            &mut writer,
+                            &mut cols,
+                            &mut rows,
+                            &mut preloaded,
+                        )?;
+                    }
+                }
+            };
+
+            match attempt_result {
+                Ok(session) => {
+                    let needs_resize = (attempt_cols, attempt_rows) != (cols, rows);
+                    break (session, needs_resize);
+                }
+                Err(e) if !interactive || is_fatal_attach_error(&e) => return Err(e),
+                Err(e) => {
+                    tracing::debug!("connection attempt failed: {e:#}");
+                    let deadline = tokio::time::Instant::now() + jittered_delay(delay);
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => break,
+                            maybe_input = input_rx.recv(), if !input_eof => {
+                                match queue_disconnected_input(
+                                    maybe_input,
+                                    &mut machine,
+                                    &mut pending_data,
+                                    &mut pending_urgent,
+                                ) {
+                                    QueueOutcome::Continue => {}
+                                    QueueOutcome::Detach => return Ok(0),
+                                    QueueOutcome::Eof => {
+                                        if interactive {
+                                            return Ok(0);
                                         }
-                                        None => return Ok(0),
+                                        input_eof = true;
                                     }
                                 }
                             }
-                            delay = (delay * 2).min(Duration::from_secs(4));
+                            _ = wait_sigwinch(&mut sigwinch) => {
+                                sync_disconnected_size(
+                                    &mut writer,
+                                    &mut cols,
+                                    &mut rows,
+                                    &mut preloaded,
+                                )?;
+                            }
                         }
                     }
+                    delay = (delay * 2).min(Duration::from_secs(4));
                 }
             }
         };
+        delay = Duration::from_millis(250);
 
-        write_stdout(&session.replay_bytes).await?;
+        let session_id = attached.session_id.clone();
+        let replay_len = attached.replay_bytes.len();
+        let used_0rtt = attached.used_0rtt;
+        let accepted_0rtt = attached.zero_rtt_accepted;
+
+        if current_session_id.is_none() {
+            current_session_id = Some(session_id.clone());
+            let now = Instant::now();
+            let cached = preloaded.take();
+            let cached_matches = cached.as_ref().is_some_and(|c| {
+                interactive
+                    && c.session_id == attached.session_id
+                    && c.cols == cols
+                    && c.rows == rows
+            });
+            if let (true, Some(cached)) = (cached_matches, cached) {
+                match plan_replay(
+                    cached.stream_offset,
+                    attached.replay_end,
+                    attached.replay_bytes.len(),
+                ) {
+                    ReplayPlan::Empty => {}
+                    ReplayPlan::Delta { start, end } => {
+                        writer
+                            .write_authoritative(&attached.replay_bytes[start..end], now)
+                            .context("render cached replay delta")?;
+                    }
+                    ReplayPlan::Full => {
+                        // The cached snapshot came from this session, so keep
+                        // its input/reporting modes across the reset; replay
+                        // bytes may start after the original mode setup.
+                        writer
+                            .resume_full_replay(&attached.replay_bytes, now)
+                            .context("render full replay from cache")?;
+                    }
+                }
+            } else {
+                writer
+                    .start_full_replay(&attached.replay_bytes, now)
+                    .context("render full replay")?;
+            }
+            writer
+                .clear_prediction()
+                .context("reset prediction after attach")?;
+            consumed_offset = attached.replay_end;
+        } else {
+            apply_reconnect_replay(
+                &mut writer,
+                &attached.replay_bytes,
+                attached.replay_end,
+                &mut consumed_offset,
+            )?;
+        }
         tracing::debug!(
-            session = %session.session_id,
-            replay_len = session.replay_bytes.len(),
-            used_0rtt = session.used_0rtt,
-            accepted_0rtt = session.zero_rtt_accepted,
+            session = %session_id,
+            replay_len,
+            used_0rtt,
+            accepted_0rtt,
             "attached"
         );
 
-        let mut live = spawn_live_session(session);
+        let mut live = spawn_live_session(attached);
+        let had_pending_input = !pending_data.is_empty();
         for data in pending_data.drain(..) {
             let _ = live.data_tx.send(data);
         }
         for kind in pending_urgent.drain(..) {
             let _ = live.control_tx.send(ClientMessage::UrgentSignal(kind));
+        }
+        if had_pending_input {
+            writer.sent(Instant::now());
+        }
+        if resize_after_attach {
+            let _ = live.control_tx.send(ClientMessage::Resize { cols, rows });
+        }
+        if input_eof && eof_idle_deadline.is_none() {
+            eof_idle_deadline = Some(Instant::now() + EOF_IDLE_GRACE);
+        }
+        if interactive && !cache_dirty && cache_deadline.is_none() {
+            cache_dirty = true;
+            cache_deadline = Some(Instant::now() + SCREEN_CACHE_INTERVAL);
         }
 
         let connection = live.connection.clone();
@@ -674,9 +1086,33 @@ pub async fn attach_interactive(
         let closed = connection.closed();
         tokio::pin!(closed);
 
+        let mut output_open = true;
         let end = loop {
             tokio::select! {
-                _ = &mut closed => break LiveEnd::Lost,
+                maybe_output = live.output_rx.recv(), if output_open => match maybe_output {
+                    Some(chunk) => {
+                        let now = Instant::now();
+                        if let Err(e) = writer
+                            .write_authoritative(&chunk, now)
+                            .context("write terminal output")
+                        {
+                            live.close(b"write error");
+                            return Err(e);
+                        }
+                        consumed_offset =
+                            consumed_offset.saturating_add(chunk.len() as u64);
+                        if eof_idle_deadline.is_some() {
+                            eof_idle_deadline = Some(now + EOF_IDLE_GRACE);
+                        }
+                        if interactive {
+                            cache_dirty = true;
+                            if cache_deadline.is_none() {
+                                cache_deadline = Some(now + SCREEN_CACHE_INTERVAL);
+                            }
+                        }
+                    }
+                    None => output_open = false,
+                },
                 maybe_msg = live.server_rx.recv() => match maybe_msg {
                     Some(ServerMessage::SessionExited(code)) => break LiveEnd::Exited(code),
                     Some(ServerMessage::Error(msg)) => {
@@ -687,26 +1123,66 @@ pub async fn attach_interactive(
                     }
                     None => break LiveEnd::Lost,
                 },
-                maybe_input = input_rx.recv() => match maybe_input {
+                _ = &mut closed => break LiveEnd::Lost,
+                maybe_input = input_rx.recv(), if !input_eof => match maybe_input {
                     Some(bytes) if bytes.is_empty() => {
+                        let now = Instant::now();
                         let mut data = Vec::new();
                         machine.flush_pending(&mut data);
                         if !data.is_empty() {
+                            if let Err(e) = writer
+                                .local_input(&data, now)
+                                .context("update terminal prediction")
+                            {
+                                live.close(b"write error");
+                                return Err(e);
+                            }
                             let _ = data_tx.send(data);
+                            writer.sent(now);
+                        } else if interactive {
+                            if let Err(e) = writer
+                                .interrupt_prediction()
+                                .context("clear terminal prediction")
+                            {
+                                live.close(b"write error");
+                                return Err(e);
+                            }
                         }
-                        let _ = control_tx.send(ClientMessage::Detach);
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        break LiveEnd::Detached;
+                        if interactive {
+                            let _ = control_tx.send(ClientMessage::Detach);
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            break LiveEnd::Detached;
+                        }
+                        input_eof = true;
+                        eof_idle_deadline = Some(now + EOF_IDLE_GRACE);
                     }
                     Some(bytes) => {
                         let mut data = Vec::new();
                         let mut urgent = Vec::new();
                         let detach = machine.process(&bytes, &mut data, &mut urgent);
-                        for kind in urgent {
-                            let _ = control_tx.send(ClientMessage::UrgentSignal(kind));
+                        let now = Instant::now();
+                        if !urgent.is_empty() || detach {
+                            if let Err(e) = writer
+                                .interrupt_prediction()
+                                .context("clear terminal prediction")
+                            {
+                                live.close(b"write error");
+                                return Err(e);
+                            }
+                            for kind in urgent {
+                                let _ = control_tx.send(ClientMessage::UrgentSignal(kind));
+                            }
                         }
                         if !data.is_empty() {
+                            if let Err(e) = writer
+                                .local_input(&data, now)
+                                .context("update terminal prediction")
+                            {
+                                live.close(b"write error");
+                                return Err(e);
+                            }
                             let _ = data_tx.send(data);
+                            writer.sent(now);
                         }
                         if detach {
                             let _ = control_tx.send(ClientMessage::Detach);
@@ -714,14 +1190,57 @@ pub async fn attach_interactive(
                             break LiveEnd::Detached;
                         }
                     }
-                    None => break LiveEnd::Detached,
+                    None => {
+                        if interactive {
+                            break LiveEnd::Detached;
+                        }
+                        input_eof = true;
+                        eof_idle_deadline = Some(Instant::now() + EOF_IDLE_GRACE);
+                    }
+                },
+                _ = wait_deadline(writer.next_prediction_deadline()) => {
+                    if let Err(e) = writer
+                        .expire_prediction(Instant::now())
+                        .context("expire terminal prediction")
+                    {
+                        live.close(b"write error");
+                        return Err(e);
+                    }
+                },
+                _ = wait_deadline(eof_idle_deadline) => {
+                    let _ = control_tx.send(ClientMessage::Detach);
+                    break LiveEnd::EofDetached;
+                },
+                _ = wait_deadline(cache_deadline) => {
+                    if interactive && cache_dirty {
+                        cache_ctx.save(
+                            &session_id,
+                            cols,
+                            rows,
+                            consumed_offset,
+                            &writer,
+                        );
+                    }
+                    cache_dirty = false;
+                    cache_deadline = None;
                 },
                 _ = wait_sigwinch(&mut sigwinch) => {
                     let (c, r) = term::terminal_size();
                     if (c, r) != (cols, rows) {
                         cols = c;
                         rows = r;
+                        if let Err(e) = writer.resize(cols, rows).context("resize terminal state") {
+                            live.close(b"write error");
+                            return Err(e);
+                        }
                         let _ = control_tx.send(ClientMessage::Resize { cols, rows });
+                        if interactive {
+                            cache_dirty = true;
+                            if cache_deadline.is_none() {
+                                cache_deadline =
+                                    Some(Instant::now() + SCREEN_CACHE_INTERVAL);
+                            }
+                        }
                     }
                 },
             }
@@ -729,25 +1248,194 @@ pub async fn attach_interactive(
 
         match end {
             LiveEnd::Detached => {
-                live.abort_all();
+                live.close(b"detached");
                 drop(live);
+                writer.finish().context("finish terminal state")?;
+                cache_ctx.save(&session_id, cols, rows, consumed_offset, &writer);
+                return Ok(0);
+            }
+            LiveEnd::EofDetached => {
+                let drain_deadline = tokio::time::Instant::now() + DETACH_DRAIN_GRACE;
+                let mut output_open = true;
+                let mut server_open = true;
+                while output_open || server_open {
+                    tokio::select! {
+                        maybe_output = live.output_rx.recv(), if output_open => match maybe_output {
+                            Some(chunk) => {
+                                if let Err(e) = writer
+                                    .write_authoritative(&chunk, Instant::now())
+                                    .context("write terminal output")
+                                {
+                                    live.close(b"write error");
+                                    return Err(e);
+                                }
+                                consumed_offset =
+                                    consumed_offset.saturating_add(chunk.len() as u64);
+                            }
+                            None => output_open = false,
+                        },
+                        maybe_msg = live.server_rx.recv(), if server_open => match maybe_msg {
+                            Some(_) => {}
+                            None => server_open = false,
+                        },
+                        _ = tokio::time::sleep_until(drain_deadline) => break,
+                    }
+                }
+                live.close(b"detached");
+                drop(live);
+                writer.finish().context("finish terminal state")?;
+                cache_ctx.save(&session_id, cols, rows, consumed_offset, &writer);
                 return Ok(0);
             }
             LiveEnd::Exited(code) => {
-                // Let the output task drain any final PTY bytes after the
-                // server's data stream FIN before tearing it down.
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(1000), &mut live.output_task).await;
-                live.abort_all();
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+                while let Ok(Some(chunk)) =
+                    tokio::time::timeout_at(deadline, live.output_rx.recv()).await
+                {
+                    if let Err(e) = writer
+                        .write_authoritative(&chunk, Instant::now())
+                        .context("write final terminal output")
+                    {
+                        live.close(b"write error");
+                        return Err(e);
+                    }
+                    consumed_offset = consumed_offset.saturating_add(chunk.len() as u64);
+                }
+                live.close(b"exited");
                 drop(live);
+                writer.finish().context("finish terminal state")?;
                 return Ok(code);
             }
             LiveEnd::Lost => {
-                live.abort_all();
-                connection.close(VarInt::from_u32(0), b"reconnect");
+                live.close(b"reconnect");
                 drop(live);
-                // Loop around; `current` is None so we reconnect with backoff.
+                writer
+                    .clear_prediction()
+                    .context("clear terminal prediction")?;
+                cache_ctx.save(&session_id, cols, rows, consumed_offset, &writer);
+                continue 'outer;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emulator::ShadowTerminal;
+    use fash_proto::ProtoError;
+
+    fn rendered(writer: &ScreenWriter<Vec<u8>>) -> ShadowTerminal {
+        let mut emulator = ShadowTerminal::new(20, 4);
+        emulator.feed(writer.inner());
+        emulator
+    }
+
+    #[test]
+    fn reconnect_replay_applies_only_unseen_bytes_and_updates_offset() {
+        let now = Instant::now();
+        let mut writer = ScreenWriter::new(Vec::new(), 20, 4, true);
+        writer.start_full_replay(b"$ ", now).unwrap();
+        writer.write_authoritative(b"abc", now).unwrap();
+        let mut consumed = 5;
+
+        // The ring window starts exactly at the consumed offset.
+        apply_reconnect_replay(&mut writer, b"def", 8, &mut consumed).unwrap();
+        assert_eq!(consumed, 8);
+        assert_eq!(rendered(&writer).live_char(0, 5), Some('d'));
+        assert_eq!(rendered(&writer).live_char(0, 7), Some('f'));
+
+        // Replaying the same tail again emits nothing.
+        let after_delta = writer.inner().len();
+        apply_reconnect_replay(&mut writer, b"def", 8, &mut consumed).unwrap();
+        assert_eq!(consumed, 8);
+        assert_eq!(writer.inner().len(), after_delta);
+
+        // A wrapped ring that no longer covers `consumed` forces a full
+        // replay with preserved modes and resets the offset.
+        apply_reconnect_replay(&mut writer, b"xyz", 100, &mut consumed).unwrap();
+        assert_eq!(consumed, 100);
+        let shown = rendered(&writer);
+        assert_eq!(shown.live_char(0, 0), Some('x'));
+        assert_eq!(shown.live_char(0, 1), Some('y'));
+        assert_eq!(shown.live_char(0, 2), Some('z'));
+    }
+
+    #[test]
+    fn disconnected_eof_flushes_a_pending_detach_prefix() {
+        let mut machine = DetachMachine::new(0x1d);
+        let mut pending_data = Vec::new();
+        let mut pending_urgent = Vec::new();
+        let outcome = queue_disconnected_input(
+            Some(vec![b'a', 0x1d]),
+            &mut machine,
+            &mut pending_data,
+            &mut pending_urgent,
+        );
+        assert!(matches!(outcome, QueueOutcome::Continue));
+        assert_eq!(pending_data, vec![b"a".to_vec()]);
+
+        let outcome = queue_disconnected_input(
+            Some(Vec::new()),
+            &mut machine,
+            &mut pending_data,
+            &mut pending_urgent,
+        );
+        assert!(matches!(outcome, QueueOutcome::Eof));
+        assert_eq!(pending_data, vec![b"a".to_vec(), vec![0x1d]]);
+    }
+
+    #[test]
+    fn disconnected_input_detects_detach_and_queues_data() {
+        let mut machine = DetachMachine::new(0x1d);
+        let mut pending_data = Vec::new();
+        let mut pending_urgent = Vec::new();
+        let outcome = queue_disconnected_input(
+            Some(
+                b"ls
+\x1dd"
+                    .to_vec(),
+            ),
+            &mut machine,
+            &mut pending_data,
+            &mut pending_urgent,
+        );
+        assert!(matches!(outcome, QueueOutcome::Detach));
+        assert_eq!(pending_data, vec![b"ls\n".to_vec()]);
+    }
+
+    #[test]
+    fn fatal_errors_are_classified_for_fast_failure() {
+        assert!(is_fatal_attach_error(&anyhow::Error::new(ServerError(
+            "session not found".into()
+        ))));
+        assert!(is_fatal_attach_error(&anyhow::Error::new(
+            ProtoError::TruncatedFrame
+        )));
+        assert!(is_fatal_attach_error(&anyhow::Error::new(
+            quinn::ConnectionError::VersionMismatch
+        )));
+        assert!(!is_fatal_attach_error(&anyhow::anyhow!("transient")));
+    }
+
+    #[test]
+    fn cache_keys_cover_default_new_and_target_requests() {
+        assert_eq!(
+            cache_preload_keys(&AttachRequest::Default),
+            vec!["default".to_string()]
+        );
+        assert!(cache_preload_keys(&AttachRequest::New("work".into())).is_empty());
+        assert_eq!(
+            cache_preload_keys(&AttachRequest::Target("work".into())),
+            vec!["target:work".to_string(), "session:work".to_string()]
+        );
+        assert_eq!(
+            cache_save_keys(&AttachRequest::New("work".into()), "abc"),
+            vec!["target:work".to_string(), "session:abc".to_string()]
+        );
+        assert_eq!(
+            cache_save_keys(&AttachRequest::Target("work".into()), "abc"),
+            vec!["target:work".to_string(), "session:abc".to_string()]
+        );
     }
 }

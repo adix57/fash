@@ -113,6 +113,7 @@ impl TestServer {
             client_key: self.certs.join("client.key"),
             detach_key: 0x1d,
             tickets_dir: self.dir.path().join(tickets_name),
+            screens_dir: self.dir.path().join("screens"),
         }
     }
 
@@ -127,6 +128,7 @@ impl TestServer {
             client_key: certs.join("client.key"),
             detach_key: 0x1d,
             tickets_dir: self.dir.path().join(tickets_name),
+            screens_dir: self.dir.path().join("screens"),
         }
     }
 

@@ -149,6 +149,11 @@ mod tests {
                 cols: 80,
                 rows: 24,
             },
+            ClientMessage::AttachTarget {
+                target: "dev".into(),
+                cols: 80,
+                rows: 24,
+            },
             ClientMessage::Resize {
                 cols: 200,
                 rows: 60,
@@ -176,6 +181,7 @@ mod tests {
             ServerMessage::Attached {
                 session_id: "s1".into(),
                 replay_bytes: (0..=255u8).cycle().take(70_000).collect(),
+                replay_end: 123_456,
             },
             ServerMessage::SessionExited(0),
             ServerMessage::SessionExited(130),
