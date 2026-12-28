@@ -105,8 +105,17 @@ enum StreamState {
     SosPmApcString,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptSignal {
+    Start,
+    Finish,
+}
+
 #[derive(Debug)]
 struct AnsiStream {
+    osc: Option<String>,
+    signal: Option<PromptSignal>,
+    prompt_suffix: usize,
     state: StreamState,
     utf8_remaining: u8,
 }
@@ -114,6 +123,9 @@ struct AnsiStream {
 impl Default for AnsiStream {
     fn default() -> Self {
         Self {
+            osc: None,
+            signal: None,
+            prompt_suffix: 0,
             state: StreamState::Ground,
             utf8_remaining: 0,
         }
@@ -136,6 +148,15 @@ impl AnsiStream {
                 // it; restart at ground with this byte for tracking purposes.
                 self.utf8_remaining = 0;
             }
+            // ZLE enables bracketed paste immediately after its line-init hook.
+            // Anything else after the marker may have moved the editing cursor.
+            if self.signal == Some(PromptSignal::Start) {
+                if b"\x1b[?2004h".get(self.prompt_suffix) == Some(&byte) {
+                    self.prompt_suffix += 1;
+                } else {
+                    self.signal = None;
+                }
+            }
             self.step(byte);
         }
     }
@@ -157,7 +178,10 @@ impl AnsiStream {
                 0x50 => self.state = DcsEntry,
                 0x58 | 0x5e | 0x5f => self.state = SosPmApcString,
                 0x5b => self.state = CsiEntry,
-                0x5d => self.state = OscString,
+                0x5d => {
+                    self.osc = Some(String::new());
+                    self.state = OscString;
+                }
                 0x30..=0x4f | 0x51..=0x57 | 0x59..=0x5a | 0x5c | 0x60..=0x7e => self.state = Ground,
                 _ => {}
             },
@@ -236,9 +260,26 @@ impl AnsiStream {
                 _ => {}
             },
             OscString => match byte {
-                0x07 | 0x18 | 0x1a => self.state = Ground,
+                0x07 => {
+                    self.prompt_suffix = 0;
+                    match self.osc.take().as_deref() {
+                        Some("777;fash;prompt") => self.signal = Some(PromptSignal::Start),
+                        Some("777;fash;finish") => self.signal = Some(PromptSignal::Finish),
+                        _ => {}
+                    }
+                    self.state = Ground;
+                }
+                0x18 | 0x1a => self.state = Ground,
                 0x1b => self.state = Escape,
-                _ => {}
+                _ => {
+                    if let Some(osc) = &mut self.osc {
+                        if osc.len() < 16 && byte.is_ascii() {
+                            osc.push(byte as char);
+                        } else {
+                            self.osc = None;
+                        }
+                    }
+                }
             },
             SosPmApcString => match byte {
                 0x18 | 0x1a => self.state = Ground,
@@ -288,6 +329,18 @@ impl ShadowTerminal {
         self.flush_expired_sync();
         self.stream.advance(bytes);
         self.parser.advance(&mut self.term, bytes);
+    }
+
+    pub(crate) fn take_prompt_signal(&mut self) -> Option<PromptSignal> {
+        if self.is_grounded() {
+            return self.stream.signal.take();
+        }
+        None
+    }
+
+    pub(crate) fn discard_prompt_signal(&mut self) {
+        self.stream.signal = None;
+        self.stream.osc = None;
     }
 
     /// Flush a synchronized output (DEC mode 2026) buffer whose timeout

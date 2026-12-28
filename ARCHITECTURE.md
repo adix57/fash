@@ -250,8 +250,15 @@ Tokio worker threads:
   server's `Attached` response arrives, it checks the returned `session_id` and
   stream offset before applying any replay delta. Invalid, stale, mismatched,
   or non-private cache entries are ignored.
-- **Prediction safety**: `Predictor` only paints after a non-space echo has
-  proved the remote echoes ordinary input for the current run, only when the
+- **Prompt editing**: Optional Bash and Zsh startup scripts mark a fresh
+  command line with a private OSC sequence. The stream parser tracks split
+  markers and ignores cached and replayed signals. The client tracks local
+  line and cursor states and confirms them against the shadow screen as the
+  shell echoes or redraws. Each key still travels on the raw PTY stream.
+  Only a simple single-line ASCII command is eligible. Enter, unsupported
+  edits, mismatches and disconnects stop local editing until a new prompt.
+- **Prediction safety**: Without integration, `Predictor` only paints after a
+  non-space echo has proved the remote echoes ordinary input for the current run, only when the
   QUIC connection's own smoothed RTT is above ~12 ms (so fast typing cadences
   cannot distort the measurement), only on the normal bottom screen with a
   visible cursor, and only for short printable-ASCII chunks. The expiry
@@ -264,9 +271,8 @@ Tokio worker threads:
   expiry, and external state resets all withdraw the overlay and clear trust.
   Prediction is also blocked whenever the authoritative byte stream is
   mid-escape/control string/UTF-8 or inside a synchronized update, so predicted
-  bytes are never injected into an incomplete control sequence. The first
-  character on a new prompt still waits for its echo, so passwords typed at
-  no-echo prompts are never predicted.
+  bytes are never injected into an incomplete control sequence. Enter holds only
+  previously painted cells, keeping hidden input hidden.
 - `SIGWINCH` triggers `crossterm::terminal::size()`, resizes both the shadow
   terminal and remote PTY via `Resize`, and withdraws predictions.
 - Detach state machine:

@@ -6,6 +6,7 @@ pub mod client;
 pub mod config;
 pub mod emulator;
 pub mod predict;
+mod prompt;
 pub mod term;
 pub mod tickets;
 mod udp;

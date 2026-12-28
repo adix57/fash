@@ -13,9 +13,11 @@ use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use crate::emulator::{
-    append_restored_modes, append_sgr, RestoreCell, ShadowTerminal, SCREEN_RESET,
+    append_restored_modes, append_sgr, CursorSnapshot, PromptSignal, RestoreCell, ShadowTerminal,
+    SCREEN_RESET,
 };
 use crate::predict::Predictor;
+use crate::prompt::Prompt;
 
 /// Local input larger than this is treated as paste/bulk input and is never
 /// predicted.
@@ -42,7 +44,8 @@ struct PaintedCell {
 #[derive(Debug)]
 struct Painted {
     base_col: usize,
-    end_col: usize,
+    cursor_col: usize,
+    start_col: usize,
     cells: Vec<PaintedCell>,
 }
 
@@ -50,6 +53,9 @@ pub struct ScreenWriter<W: Write> {
     out: W,
     emulator: ShadowTerminal,
     predictor: Predictor,
+    prompt: Option<Prompt>,
+    integrated: bool,
+    typed_ahead: bool,
     interactive: bool,
     painted: Option<Painted>,
 }
@@ -60,6 +66,9 @@ impl<W: Write> ScreenWriter<W> {
             out,
             emulator: ShadowTerminal::new(cols, rows),
             predictor: Predictor::default(),
+            prompt: None,
+            integrated: false,
+            typed_ahead: false,
             interactive,
             painted: None,
         }
@@ -95,7 +104,7 @@ impl<W: Write> ScreenWriter<W> {
         let rows = self.emulator.rows() as u16;
         self.emulator = ShadowTerminal::new(cols, rows);
         self.emulator.feed(snapshot);
-        self.predictor.clear();
+        self.reset_predictions();
         self.out.write_all(&frame)?;
         self.out.flush()
     }
@@ -133,12 +142,27 @@ impl<W: Write> ScreenWriter<W> {
         self.emulator = ShadowTerminal::new(cols, rows);
         self.emulator.feed(&prefix);
         self.emulator.feed(replay);
-        self.predictor.clear();
+        self.reset_predictions();
         self.out.write_all(&frame)?;
         self.out.flush()
     }
 
-    /// Write authoritative output bytes (live stream or replay delta).
+    fn reset_predictions(&mut self) {
+        self.prompt = None;
+        self.emulator.discard_prompt_signal();
+        self.typed_ahead = false;
+        self.predictor.clear();
+    }
+
+    /// Replayed markers describe past prompts. Never arm local editing from
+    /// them, including a marker split between replay and live output.
+    pub(crate) fn replay_delta(&mut self, bytes: &[u8], now: Instant) -> io::Result<()> {
+        self.write_authoritative(bytes, now)?;
+        self.reset_predictions();
+        Ok(())
+    }
+
+    /// Write authoritative output bytes from the live stream.
     pub fn write_authoritative(&mut self, bytes: &[u8], now: Instant) -> io::Result<()> {
         if !self.interactive {
             self.out.write_all(bytes)?;
@@ -150,9 +174,31 @@ impl<W: Write> ScreenWriter<W> {
         self.append_withdraw(&mut frame);
         frame.extend_from_slice(bytes);
         self.emulator.feed(bytes);
-        self.predictor.output(&self.emulator, now);
-        if !self.emulator.can_predict() {
-            self.predictor.reset();
+        match self.emulator.take_prompt_signal() {
+            Some(PromptSignal::Start) => {
+                self.integrated = true;
+                self.predictor.reset();
+                self.prompt = if self.typed_ahead {
+                    None
+                } else {
+                    Prompt::start(&self.emulator)
+                };
+                self.typed_ahead = false;
+            }
+            Some(PromptSignal::Finish) => self.prompt = None,
+            None if self.integrated => {
+                if let Some(prompt) = &mut self.prompt {
+                    if !prompt.reconcile(&self.emulator) {
+                        self.prompt = None;
+                    }
+                }
+            }
+            None => {
+                self.predictor.output(&self.emulator, now);
+                if !self.emulator.can_predict() {
+                    self.predictor.reset();
+                }
+            }
         }
         self.append_paint(&mut frame);
         self.out.write_all(&frame)?;
@@ -174,8 +220,18 @@ impl<W: Write> ScreenWriter<W> {
             return Ok(());
         }
         let mut frame = Vec::with_capacity(128);
+        let visible = self.painted.as_ref().map_or(0, |p| p.cells.len());
         self.append_withdraw(&mut frame);
-        if data == [0x7f] || data == [0x08] {
+        if self.integrated {
+            if let Some(prompt) = &mut self.prompt {
+                if !self.emulator.can_predict() || !prompt.input(data, self.emulator.cols(), now) {
+                    self.prompt = None;
+                }
+            }
+            // Input sent before an outstanding prompt arrives may already
+            // have moved the shell cursor beyond the marked position.
+            self.typed_ahead = !data.ends_with(b"\r") && !data.ends_with(b"\n");
+        } else if data == [0x7f] || data == [0x08] {
             self.predictor.backspace();
         } else {
             let mut handled = false;
@@ -212,7 +268,7 @@ impl<W: Write> ScreenWriter<W> {
                 if enter {
                     // Enter keeps the currently painted tail visible until its
                     // echo arrives instead of shrinking the line and regrowing.
-                    self.predictor.submit();
+                    self.predictor.submit_visible(visible);
                 }
             } else {
                 self.predictor.interrupt();
@@ -230,6 +286,8 @@ impl<W: Write> ScreenWriter<W> {
         }
         let mut frame = Vec::new();
         self.append_withdraw(&mut frame);
+        self.prompt = None;
+        self.typed_ahead = false;
         self.predictor.interrupt();
         self.out.write_all(&frame)?;
         self.out.flush()
@@ -238,7 +296,10 @@ impl<W: Write> ScreenWriter<W> {
     /// Deadline of the earliest pending prediction, if any.
     pub fn next_prediction_deadline(&self) -> Option<Instant> {
         if self.interactive {
-            self.predictor.next_deadline()
+            self.prompt
+                .as_ref()
+                .and_then(Prompt::deadline)
+                .or_else(|| self.predictor.next_deadline())
         } else {
             None
         }
@@ -250,7 +311,14 @@ impl<W: Write> ScreenWriter<W> {
         if !self.interactive {
             return Ok(false);
         }
-        if !self.predictor.expire(now) {
+        if self
+            .prompt
+            .as_ref()
+            .and_then(Prompt::deadline)
+            .is_some_and(|d| now >= d)
+        {
+            self.prompt = None;
+        } else if !self.predictor.expire(now) {
             return Ok(false);
         }
         let mut frame = Vec::new();
@@ -268,7 +336,7 @@ impl<W: Write> ScreenWriter<W> {
         }
         let mut frame = Vec::new();
         self.append_withdraw(&mut frame);
-        self.predictor.clear();
+        self.reset_predictions();
         self.out.write_all(&frame)?;
         self.out.flush()
     }
@@ -280,7 +348,7 @@ impl<W: Write> ScreenWriter<W> {
         let mut frame = Vec::new();
         self.append_withdraw(&mut frame);
         self.emulator.resize(cols, rows);
-        self.predictor.clear();
+        self.reset_predictions();
         self.out.write_all(&frame)?;
         self.out.flush()
     }
@@ -299,7 +367,7 @@ impl<W: Write> ScreenWriter<W> {
         if self.interactive {
             let mut frame = Vec::new();
             self.append_withdraw(&mut frame);
-            self.predictor.clear();
+            self.reset_predictions();
             self.out.write_all(&frame)?;
             self.out.flush()?;
         }
@@ -311,12 +379,11 @@ impl<W: Write> ScreenWriter<W> {
             return;
         };
         if painted.cells.is_empty() {
+            append_move(buf, painted.cursor_col, painted.base_col);
             return;
         }
-        let left = painted.end_col.saturating_sub(painted.base_col);
-        append_move_left(buf, left);
-
-        let mut cur = painted.base_col;
+        append_move(buf, painted.cursor_col, painted.start_col);
+        let mut cur = painted.start_col;
         for cell in &painted.cells {
             if cell.col > cur {
                 append_move_right(buf, cell.col - cur);
@@ -326,13 +393,19 @@ impl<W: Write> ScreenWriter<W> {
             buf.extend_from_slice(cell.orig.ch.encode_utf8(&mut ch_buf).as_bytes());
             cur = cell.col + 1;
         }
-        let back = cur.saturating_sub(painted.base_col);
-        append_move_left(buf, back);
+        append_move(buf, cur, painted.base_col);
         append_sgr(buf, &self.emulator.template_style());
     }
 
     fn append_paint(&mut self, buf: &mut Vec<u8>) {
         if !self.interactive || self.painted.is_some() || !self.emulator.can_predict() {
+            return;
+        }
+        if let Some(prompt) = &self.prompt {
+            if let Some((text, cursor, width)) = prompt.overlay() {
+                self.painted =
+                    Self::paint_line(&self.emulator, buf, prompt.origin, text, cursor, width);
+            }
             return;
         }
         let (predicted, _) = self.predictor.overlay();
@@ -375,13 +448,57 @@ impl<W: Write> ScreenWriter<W> {
             buf.extend_from_slice(cell.ch.encode_utf8(&mut ch_buf).as_bytes());
             cur = cell.col + 1;
         }
-        let end_col = cur;
         self.painted = Some(Painted {
             base_col: base.col,
-            end_col,
+            start_col: base.col,
+            cursor_col: cur,
             cells,
         });
     }
+
+    fn paint_line(
+        emulator: &ShadowTerminal,
+        buf: &mut Vec<u8>,
+        origin: CursorSnapshot,
+        text: &[u8],
+        cursor: usize,
+        width: usize,
+    ) -> Option<Painted> {
+        let base = emulator.visible_cursor()?;
+        let end = origin.col + width;
+        // Only rewrite the changed suffix. Cursor-only edits need no cells.
+        let start = (origin.col..end)
+            .find(|&col| {
+                let desired = text.get(col - origin.col).copied().unwrap_or(b' ') as char;
+                emulator.live_char(origin.row, col) != Some(desired)
+            })
+            .unwrap_or(end);
+        let mut cells = Vec::new();
+        for col in start..end {
+            let orig = emulator.underlay_cell(origin.row, col)?;
+            let ch = text.get(col - origin.col).copied().unwrap_or(b' ') as char;
+            cells.push(PaintedCell { col, ch, orig });
+        }
+        if cells.is_empty() {
+            append_move(buf, base.col, cursor);
+        } else {
+            append_move(buf, base.col, start);
+            append_sgr(buf, &emulator.template_style());
+            buf.extend(cells.iter().map(|cell| cell.ch as u8));
+            append_move(buf, end, cursor);
+        }
+        Some(Painted {
+            base_col: base.col,
+            start_col: start,
+            cursor_col: cursor,
+            cells,
+        })
+    }
+}
+
+fn append_move(buf: &mut Vec<u8>, from: usize, to: usize) {
+    append_move_left(buf, from.saturating_sub(to));
+    append_move_right(buf, to.saturating_sub(from));
 }
 
 fn append_move_right(buf: &mut Vec<u8>, amount: usize) {
@@ -492,6 +609,189 @@ mod tests {
             physical.render_snapshot(),
             writer.emulator.render_snapshot()
         );
+    }
+
+    const MARKER: &[u8] = b"\x1b]777;fash;prompt\x07";
+
+    fn prompt_writer() -> ScreenWriter<Vec<u8>> {
+        let now = Instant::now();
+        let mut writer = ScreenWriter::new(Vec::new(), 20, 4, true);
+        attach(&mut writer, now).unwrap();
+        for byte in MARKER {
+            writer.write_authoritative(&[*byte], now).unwrap();
+        }
+        writer
+    }
+
+    fn check_line(writer: &ScreenWriter<Vec<u8>>, text: &str, cursor: usize) {
+        let terminal = fresh(writer);
+        assert_eq!(
+            terminal.visible_cursor(),
+            Some(CursorSnapshot {
+                row: 0,
+                col: cursor + 2
+            })
+        );
+        for (i, ch) in text
+            .chars()
+            .chain(std::iter::repeat(' '))
+            .take(17)
+            .enumerate()
+        {
+            assert_eq!(terminal.live_char(0, 2 + i), Some(ch));
+        }
+    }
+
+    #[test]
+    fn prompt_edits_are_visible_before_echo_and_survive_split_redraws() {
+        let now = Instant::now();
+        let mut writer = prompt_writer();
+        writer.local_input(b"a", now).unwrap();
+        check_line(&writer, "a", 1);
+        writer.local_input(b"bc", now).unwrap();
+        writer.write_authoritative(b"abc", now).unwrap();
+        assert_physical_matches(&writer);
+        for byte in b"\x1b[D" {
+            writer.local_input(&[*byte], now).unwrap();
+        }
+        check_line(&writer, "abc", 2);
+        writer.local_input(b"X", now).unwrap();
+        check_line(&writer, "abXc", 3);
+        for byte in b"\x08Xc\x08" {
+            writer.write_authoritative(&[*byte], now).unwrap();
+            check_line(&writer, "abXc", 3);
+        }
+        writer.local_input(b"\x7f", now).unwrap();
+        check_line(&writer, "abc", 2);
+        writer
+            .write_authoritative(b"\x08\x1b[1Pc\x08", now)
+            .unwrap();
+        writer.local_input(b"\x1b[C\x7f", now).unwrap();
+        check_line(&writer, "ab", 2);
+        writer
+            .write_authoritative(b"\x1b[C\x08\x1b[K", now)
+            .unwrap();
+        assert_physical_matches(&writer);
+    }
+
+    #[test]
+    fn rapid_deletes_cover_spaces_and_reconcile_split_arrow_echoes() {
+        let now = Instant::now();
+        let mut writer = prompt_writer();
+        writer.local_input(b"a b", now).unwrap();
+        writer.write_authoritative(b"a b", now).unwrap();
+        writer.local_input(b"\x7f\x7f", now).unwrap();
+        check_line(&writer, "a", 1);
+        writer
+            .write_authoritative(b"\x08\x1b[K\x08\x1b[K", now)
+            .unwrap();
+        writer.local_input(b"\x1b[D", now).unwrap();
+        writer.write_authoritative(b"\x1b[", now).unwrap();
+        writer.write_authoritative(b"D", now).unwrap();
+        writer.local_input(b"b", now).unwrap();
+        check_line(&writer, "ba", 1);
+        writer.write_authoritative(b"ba\x08", now).unwrap();
+        assert_physical_matches(&writer);
+    }
+
+    #[test]
+    fn replay_split_marker_and_typeahead_cannot_arm_editing() {
+        let now = Instant::now();
+        let mut writer = prompt_writer();
+        writer.clear_prediction().unwrap();
+        writer.replay_delta(&MARKER[..8], now).unwrap();
+        writer.write_authoritative(&MARKER[8..], now).unwrap();
+        writer.local_input(b"x", now).unwrap();
+        check_line(&writer, "", 0);
+
+        let mut writer = prompt_writer();
+        writer.local_input(b"ls\r", now).unwrap();
+        writer.local_input(b"next", now).unwrap();
+        writer.write_authoritative(b"ls\r\n$ ", now).unwrap();
+        writer.write_authoritative(MARKER, now).unwrap();
+        writer.local_input(b"x", now).unwrap();
+        assert_physical_matches(&writer);
+    }
+
+    #[test]
+    fn prompt_submission_stops_at_enter_even_in_a_single_read() {
+        let mut writer = prompt_writer();
+        writer
+            .local_input(b"cmd\rsecret\r", Instant::now())
+            .unwrap();
+        check_line(&writer, "", 0);
+    }
+
+    #[test]
+    fn prompt_submission_holds_line_but_never_paints_password() {
+        let now = Instant::now();
+        let mut writer = prompt_writer();
+        writer.local_input(b"ls\r", now).unwrap();
+        check_line(&writer, "ls", 2);
+        writer.write_authoritative(b"l", now).unwrap();
+        check_line(&writer, "ls", 2);
+        writer.write_authoritative(b"s\r\nPassword: ", now).unwrap();
+        let start = writer.inner().len();
+        writer.local_input(b"secret\r", now).unwrap();
+        assert!(writer.inner()[start..].is_empty());
+        writer.write_authoritative(b"\r\n$ ", now).unwrap();
+        writer.write_authoritative(MARKER, now).unwrap();
+        writer.local_input(b"a", now).unwrap();
+        assert!(writer.inner().ends_with(b"a"));
+    }
+
+    #[test]
+    fn replay_and_unsupported_edits_do_not_enable_first_key_prediction() {
+        let now = Instant::now();
+        let mut writer = prompt_writer();
+        writer.clear_prediction().unwrap();
+        writer.replay_delta(MARKER, now).unwrap();
+        writer.local_input(b"x", now).unwrap();
+        check_line(&writer, "", 0);
+        for input in [
+            &b"\t"[..],
+            b"\x1b[A",
+            b"\x1b[200~paste\x1b[201~",
+            "é".as_bytes(),
+        ] {
+            let mut writer = prompt_writer();
+            writer.local_input(input, now).unwrap();
+            writer.local_input(b"x", now).unwrap();
+            check_line(&writer, "", 0);
+        }
+    }
+
+    #[test]
+    fn prompt_disagreement_and_resize_restore_the_authoritative_screen() {
+        let now = Instant::now();
+        let mut writer = prompt_writer();
+        writer.local_input(b"abc", now).unwrap();
+        writer.write_authoritative(b"X", now).unwrap();
+        assert_physical_matches(&writer);
+        let mut writer = prompt_writer();
+        writer.local_input(b"abc", now).unwrap();
+        writer.resize(20, 4).unwrap();
+        assert_physical_matches(&writer);
+        writer.local_input(b"x", now).unwrap();
+        check_line(&writer, "", 0);
+    }
+
+    #[test]
+    fn enter_never_reveals_hidden_input() {
+        let now = Instant::now();
+        for chunks in [
+            &[&b"secret\r"[..]][..],
+            &[&b"sec"[..], &b"ret"[..], &b"\r"[..]],
+        ] {
+            let mut writer = ScreenWriter::new(Vec::new(), 20, 4, true);
+            writer.set_network_rtt(RTT);
+            writer.start_full_replay(b"Password: ", now).unwrap();
+            let start = writer.inner().len();
+            for chunk in chunks {
+                writer.local_input(chunk, now).unwrap();
+            }
+            assert!(writer.inner()[start..].is_empty());
+        }
     }
 
     #[test]

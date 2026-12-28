@@ -795,7 +795,7 @@ fn apply_reconnect_replay<W: Write>(
         ReplayPlan::Empty => {}
         ReplayPlan::Delta { start, end } => {
             writer
-                .write_authoritative(&replay_bytes[start..end], now)
+                .replay_delta(&replay_bytes[start..end], now)
                 .context("render reconnect replay delta")?;
         }
         ReplayPlan::Full => {
@@ -1022,7 +1022,7 @@ pub async fn attach_interactive(transport: &Transport, request: AttachRequest) -
                     ReplayPlan::Empty => {}
                     ReplayPlan::Delta { start, end } => {
                         writer
-                            .write_authoritative(&attached.replay_bytes[start..end], now)
+                            .replay_delta(&attached.replay_bytes[start..end], now)
                             .context("render cached replay delta")?;
                     }
                     ReplayPlan::Full => {

@@ -186,9 +186,37 @@ taken on the alternate screen, while scrolled into history, mid-escape
 sequence, or during a synchronized update. Non-TTY output never uses snapshots
 or prediction and is passed through verbatim.
 
-Local echo prediction is strictly client-side. It paints a predicted cell only
-on the normal screen with a visible cursor, only for short chunks of printable
-ASCII, and only after the remote side has echoed a non-space character for the
+### Instant command editing
+
+To enable first-key prediction, copy the matching script from `scripts/` to
+`~/.config/fash/` on the **remote host**. Add the corresponding line at the end
+of your shell startup file, after prompt and key binding setup.
+
+```bash
+# ~/.bashrc
+source ~/.config/fash/fash.bash
+
+# ~/.zshrc
+source ~/.config/fash/fash.zsh
+```
+
+Start a new shell with the integration loaded. Existing sessions and prewarmed
+shells retain their startup configuration. If the initial prompt came from
+replay, press Enter at an empty prompt to get a fresh one. The client then
+shows printable ASCII, Backspace, left/right arrows and mid-line insertion
+immediately on a single line. Each key still goes straight to the remote shell.
+Enter ends editing locally, and the next live prompt enables it again.
+
+The scripts emit short terminal markers and send no command contents. Bash
+uses the primary prompt and Zsh uses line-editor hooks. If a prompt theme
+replaces Bash's `PS1` after startup, it must preserve the marker. Completion,
+history, bracketed paste, Unicode, line wrapping, custom bindings and
+full-screen applications rely on the remote shell. Unexpected redraws, resize
+and disconnect cancel the overlay.
+
+Without integration, local echo prediction is strictly client-side. It paints a
+predicted cell only on the normal screen with a visible cursor, only for short chunks of
+printable ASCII, and only after the remote side has echoed a non-space character for the
 current input run; it is enabled using the QUIC connection's own RTT once it
 exceeds ~12 ms. Using transport RTT instead of timing application echoes keeps
 prediction stable at fast typing cadences, and the echo deadline is generous
@@ -199,9 +227,9 @@ instead of shrinking the line and regrowing it, and each screen update
 unbuffered terminal handle so partial echoes never flash an intermediate
 screen. Control bytes, escape sequences, paste-sized chunks, alternate screen,
 insert mode, mismatched echo, and authoritative state resets withdraw
-predictions and clear trust; the first character on a new prompt waits for its
-echo so no-echo password prompts are never painted. Predicted bytes are only
-injected when the output stream ends at a complete escape-sequence boundary
+predictions and clear trust. The first character waits for its echo. Enter
+keeps hidden input hidden.
+Predicted bytes are only injected at a complete escape-sequence boundary
 and no synchronized update is pending. Every painted cell is restored from the
 shadow terminal model (glyph, SGR, cursor) before any authoritative output,
 expiry, resize, or exit, so the remote stream remains the single source of
@@ -322,6 +350,14 @@ The test suite includes:
   directory from bypassing CA or client-identity verification.
 
 ## Benchmark
+
+For interactive input latency, build the release binaries and run
+`python3 scripts/bench-input.py` on Linux. This requires Python 3.11+, Bash,
+Zsh, OpenSSH client and server, util-linux `script`, and OpenSSL. It uses
+temporary keys and loopback-only servers to compare local shells, SSH and
+`fash` with simulated 40, 100 and 200 ms round trips and jitter. It reports
+the 95th percentile from key input to the first terminal output bytes for
+each edit at a live prompt. Use `--rounds 10` to shorten the run.
 
 ```bash
 scripts/bench.sh

@@ -125,6 +125,33 @@ piped exit-code propagation and EOF idle detach, and fast-fail rejection for
 wrong CA, wrong client certificate, and wrong server name while sharing the
 ticket directory.
 
+## 6. Interactive input at a live prompt
+
+Measured with the release build using `python3 scripts/bench-input.py --rounds 6`.
+The benchmark used real PTYs, identical prompts and opt-in shell integration.
+It sent an empty line after attachment to get a live prompt, then waited for
+each edit to settle before sending the next key. SSH used a remote PTY allocated
+by util-linux `script`. Loopback proxies delayed QUIC and TCP traffic by
+40–60% of the requested RTT in each direction. Local shells ran without delay.
+
+Each value is the 95th percentile in milliseconds from writing the key to
+receiving the first terminal output bytes. The test measured six samples per
+edit and twelve for typing. These small samples describe this run. They
+measure terminal response before display rendering or remote confirmation.
+
+| Shell | RTT (ms) | Client | First key | Typing | Left | Insert | Backspace | Right |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Bash | 40 | fash | 1.16 | 1.78 | 0.56 | 0.40 | 0.40 | 0.44 |
+| Bash | 100 | fash | 0.64 | 0.52 | 0.50 | 0.52 | 0.61 | 0.66 |
+| Bash | 200 | fash | 0.41 | 0.42 | 0.40 | 0.60 | 0.58 | 0.42 |
+| Zsh | 40 | fash | 0.42 | 0.58 | 0.32 | 0.44 | 0.38 | 0.32 |
+| Zsh | 100 | fash | 0.41 | 0.65 | 0.72 | 0.53 | 0.35 | 0.56 |
+| Zsh | 200 | fash | 0.63 | 0.45 | 0.60 | 0.82 | 0.55 | 0.40 |
+| Bash | 200 | SSH | 216.45 | 229.81 | 219.68 | 219.70 | 230.68 | 229.17 |
+| Zsh | 200 | SSH | 232.24 | 216.62 | 218.22 | 223.61 | 216.97 | 226.28 |
+| Bash | — | Local | 0.27 | 0.27 | 0.27 | 0.25 | 0.14 | 0.26 |
+| Zsh | — | Local | 0.45 | 0.33 | 0.30 | 0.40 | 0.42 | 0.48 |
+
 ## Summary
 
 | Benchmark | Result |
@@ -135,3 +162,4 @@ ticket directory.
 | Bulk output (`seq 1 500000`) | fash ~17% higher mean throughput, both path-limited |
 | Cached-screen attach (v2, real path) | 1.78 ms median to first painted screen |
 | Loopback throughput (v2) | ~1.73M lines/s (`seq 1 100000`, 0.058 s) |
+| Live prompt input (simulated RTT) | fash p95 below 2 ms for all tested edits in both shells |

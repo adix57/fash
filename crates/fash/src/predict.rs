@@ -131,12 +131,17 @@ impl Predictor {
     /// authoritative echo arrives, but do not predict any new input until the
     /// remote has answered with output.
     pub fn submit(&mut self) {
-        self.trusted = false;
-        self.accept_input = false;
-        self.held = self.pending.iter().any(|p| p.run == self.run);
-        if !self.held {
+        self.submit_visible(self.pending.len());
+    }
+
+    pub(crate) fn submit_visible(&mut self, visible: usize) {
+        self.pending.truncate(visible);
+        if !self.showing || !self.trusted {
             self.pending.clear();
         }
+        self.trusted = false;
+        self.accept_input = false;
+        self.held = !self.pending.is_empty();
     }
 
     /// Control input, paste, or any non-echoable byte.
