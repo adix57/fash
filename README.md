@@ -61,12 +61,13 @@ cargo build --release
 # binaries: target/release/fashd, target/release/fash
 ```
 
-Install them on `PATH`, for example:
+Install both binaries system-wide with:
 
 ```bash
-install -Dm755 target/release/fashd ~/.local/bin/fashd
-install -Dm755 target/release/fash  ~/.local/bin/fash
+sudo make install
 ```
+
+This installs `fash` and `fashd` in `/usr/local/bin`.
 
 ## Quick Start (single machine / loopback)
 

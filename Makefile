@@ -1,5 +1,5 @@
 CARGO ?= cargo
-PREFIX ?= $(HOME)/.local
+PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 CERTS_DIR ?=
 SERVER_SAN ?=
