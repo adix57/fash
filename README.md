@@ -21,8 +21,16 @@ tests.
 cargo build --release
 ```
 
-Run `sudo make install` to install the binaries, system service, and starter
-configs. See the [user guide](docs/user-guide.md) for setup and configuration.
+Install for your user into `~/.local/bin`, with private starter configs under
+`~/.config/fash` if they do not exist:
+
+```bash
+make install
+```
+
+Run `sudo make install` to install system-wide under `/usr/local/bin` with the
+system service and system configs. See the [user guide](docs/user-guide.md) for
+setup and configuration.
 
 ## Documentation
 

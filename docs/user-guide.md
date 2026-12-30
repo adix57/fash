@@ -61,13 +61,15 @@ cargo build --release
 # binaries: target/release/fashd, target/release/fash
 ```
 
-Install both binaries system-wide with:
+Install `fash` and `fashd` for your user into `~/.local/bin`, with private
+starter configs under `~/.config/fash` if they do not exist:
 
 ```bash
-sudo make install
+make install
 ```
 
-This installs `fash` and `fashd` in `/usr/local/bin`.
+Run `make install` as root to install the binaries and system service
+system-wide under `/usr/local/bin` with `/etc/fash/config.toml`.
 
 ## Quick Start (single machine / loopback)
 
@@ -199,6 +201,10 @@ interactive programs continue to receive keystrokes normally. Backspace,
 arrows, Alt-B, Alt-F, Ctrl-A, Ctrl-E, Ctrl-U, Ctrl-W and Ctrl-K work locally.
 Long commands can wrap. Ctrl-C clears the draft. Shell completion and history
 still require a round trip. Use `--no-local-edit` to disable local editing.
+With the current Zsh hook, Fash previews supported word deletions immediately
+using Zsh's word characters and then reconciles with Zsh's reply. Zsh still
+performs the deletion, so its kill ring can supply the deleted text on yank.
+This applies only to shortcuts bound to the matching built-in Zsh widgets.
 The integration reserves the `ESC [ 99 ~` binding to return the line and
 cursor after these actions. The callback accepts printable ASCII up to
 4096 bytes. Other input can fall back to the shell.
@@ -211,28 +217,38 @@ A new live prompt and another Enter are required to submit it.
 
 ### Instant command editing
 
-To enable first-key prediction, copy the matching script from `scripts/` to
-`~/.config/fash/` on the **remote host**. Add the corresponding line at the end
-of your shell startup file, after prompt and key binding setup.
+To enable first-key editing, source the matching script on the **host running
+`fashd`**, as the account the daemon logs into. `make install` puts both shell
+hooks in `~/.local/share/fash` for a per-user install, or in
+`/usr/local/share/fash` for a system-wide install. If you built from source
+without installing, you can copy the matching script from `scripts/` instead.
+
+Add the corresponding line at the end of your shell startup file, after your
+prompt and plugins. For Zsh this file is `${ZDOTDIR:-$HOME}/.zshrc`.
 
 ```bash
-# ~/.bashrc
-source ~/.config/fash/fash.bash
+# ~/.bashrc, per-user install
+source "$HOME/.local/share/fash/fash.bash"
 
-# ~/.zshrc
-source ~/.config/fash/fash.zsh
+# .zshrc, per-user install
+source "$HOME/.local/share/fash/fash.zsh"
 ```
+
+For a system-wide install, use `/usr/local/share/fash/` in the source line.
+Replace the previous source line if it points at an older copy of the script.
 
 Start a new shell with the integration loaded. Existing sessions and prewarmed
 shells retain their startup configuration. If the initial prompt came from
-replay, press Enter at an empty prompt to get a fresh one. The client then
-shows printable ASCII, Backspace, left/right arrows and mid-line insertion
-immediately on a single line. Each key still goes straight to the remote shell.
-Enter ends editing locally, and the next live prompt enables it again.
+replay, press Enter at an empty prompt to get a fresh one. With the default
+local editor, printable ASCII and supported edits appear immediately and the
+line is sent on Enter. With `--no-local-edit`, the client predicts supported
+single-line edits while still sending each key to the remote shell.
 
 The scripts emit short prompt markers. In local editing mode, the shell
-returns the editable command and cursor after a completion or history request. Bash
-uses the primary prompt and Zsh uses line-editor hooks. If a prompt theme
+returns the editable command and cursor after a completion or history request.
+If Zsh leaves a literal tab or other unsupported text in the line, Zsh keeps
+editing that line and local editing resumes at the next live prompt. Bash uses
+the primary prompt and Zsh uses line-editor hooks. If a prompt theme
 replaces Bash's `PS1` after startup, it must preserve the marker. Completion,
 history, bracketed paste, Unicode, line wrapping, custom bindings and
 full-screen applications rely on the remote shell. Unexpected redraws, resize
@@ -325,11 +341,8 @@ for each account. The client continues using its ordinary per-user
 `~/.config/fash/config.toml` with that certificate.
 
 Keep `/etc/fash/config.toml` and `server.key` root-owned with mode `0600`; the
-certificates can be root-owned and readable. Install the binaries and system unit:
-
-```bash
-sudo make install
-```
+certificates can be root-owned and readable. Install the binaries and system
+unit system-wide by running `make install` as root.
 
 The first install creates `/etc/fash/config.toml` with system daemon defaults
 and commented options. It also creates `~/.config/fash/config.toml` for the
@@ -488,22 +501,40 @@ characters, command contents, screen output and session identifiers.
   the client received a key from stdin. Use `id` and `offset` together to
   identify it. Keys in one read share a timestamp. Printable input is
   labeled `text`. Common navigation and control keys have names.
+- `key_display` gives stdin-to-terminal-write latency in `elapsed_us` and
+  `elapsed_ms`. `local_edit` is a local update; `local_batch` means multiple
+  keys shared one update. `predicted` and `predicted_deferred` identify
+  speculative updates; `predicted_word_edit` is a Zsh word deletion shown
+  while waiting for the shell. `stream_match` is a best-effort match of plain remote
+  echo; ambiguous output, including some shell redraws, is left unpaired.
+  These events measure completed terminal writes, not hardware keypresses
+  or monitor refreshes.
 - `key_action` reports the key's effect and `elapsed_us` since the read.
   `local_write` and `delayed_write` identify the completed terminal write.
   `waiting_prompt`, `waiting_echo` and `remote_only` indicate that the key
   has no confirmed local display update. The `frame` number links the event
   to the terminal update. Several keys can share one write.
-- `key_echo` records a matching remote editor state. One redraw can confirm
-  several edits. `key_effect` with `prompt_return` reports the next prompt
-  after Enter. These timings measure client observations. The client cannot
-  see hardware keypress times, physical screen refreshes or command execution.
-- `dispatch` reports time waiting for the client event loop. `frame` reports
-  the editor mode, pending edits, painted cells and terminal write duration.
+- `key_echo` records a matching remote editor state or a plain-echo match.
+  One redraw can confirm several edits. `key_effect` reports a shell reply
+  to an editing shortcut or the next prompt after Enter. A prompt return
+  includes time spent running the command.
+- `dispatch` separates the client input queue from input processing and
+  includes QUIC RTT and cumulative packet loss and congestion counts.
+  `frame` separates render preparation, terminal write and flush time.
   A zero-byte input frame means the client made no visible change.
+- `mode=waiting_live_prompt` means the local editor has not recognized a live
+  prompt marker yet. If it persists after a fresh prompt, check the shell
+  startup file on the daemon host. A recognized marker logs `local_prompt`.
 - `editing_stopped` gives the reason for falling back to remote echo.
   `rendered` measures time from the stdin read through the terminal write.
-  `network_write` means QUIC accepted the bytes locally. Incoming output
-  is logged separately because the shell can combine several echoes.
+  `editor_transition` and `editor_reply` show when input is waiting for the
+  next prompt or for the shell to handle a shortcut.
+- `network_write` shows how long input waited for the QUIC sender and how
+  long QUIC took to accept the bytes locally. Join `network_read` and
+  `output_rendered` by `connection` and `chunk` to see how long received
+  output waited for rendering and which terminal frame displayed it.
+  These records bracket network transit and server processing together;
+  they don't measure those two stages independently.
 - `cache_save`, `resize` and `disconnect` help correlate pauses with other
   client work. The final `dropped` count shows whether the background log
   queue overflowed.

@@ -479,12 +479,54 @@ struct InputBatch {
     bytes: Vec<u8>,
 }
 
+struct NetworkInput {
+    id: u64,
+    queued_at: Instant,
+    bytes: Vec<u8>,
+}
+
+impl NetworkInput {
+    fn new(id: u64, bytes: Vec<u8>) -> Self {
+        Self {
+            id,
+            queued_at: Instant::now(),
+            bytes,
+        }
+    }
+}
+
+struct NetworkOutput {
+    chunk: u64,
+    read_at: Instant,
+    bytes: Vec<u8>,
+}
+
+impl NetworkOutput {
+    fn render<W: std::io::Write>(
+        &self,
+        writer: &mut ScreenWriter<W>,
+        log: &InputLog,
+        connection: u64,
+    ) -> std::io::Result<()> {
+        let now = Instant::now();
+        let at = writer.write_live_output(&self.bytes, now, self.read_at)?;
+        log.event_at(at, format_args!(
+            "event=output_rendered connection={connection} chunk={} frame={} queue_us={} elapsed_us={}",
+            self.chunk,
+            writer.frame_number(),
+            now.duration_since(self.read_at).as_micros(),
+            at.duration_since(self.read_at).as_micros()
+        ));
+        Ok(())
+    }
+}
+
 struct LiveHandles {
     connection: Connection,
     control_tx: mpsc::UnboundedSender<ClientMessage>,
-    data_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    data_tx: mpsc::UnboundedSender<NetworkInput>,
     server_rx: mpsc::Receiver<ServerMessage>,
-    output_rx: mpsc::Receiver<Vec<u8>>,
+    output_rx: mpsc::Receiver<NetworkOutput>,
     output_reader: JoinHandle<()>,
     control_writer: JoinHandle<()>,
     data_writer: JoinHandle<()>,
@@ -511,7 +553,11 @@ impl Drop for LiveHandles {
     }
 }
 
-fn spawn_live_session(session: AttachedSession, log: InputLog) -> LiveHandles {
+fn spawn_live_session(
+    session: AttachedSession,
+    log: InputLog,
+    connection_number: u64,
+) -> LiveHandles {
     let AttachedSession {
         connection,
         control_send,
@@ -521,16 +567,32 @@ fn spawn_live_session(session: AttachedSession, log: InputLog) -> LiveHandles {
         ..
     } = session;
 
-    let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (output_tx, output_rx) = mpsc::channel::<NetworkOutput>(128);
     let output_log = log.clone();
     let output_reader = tokio::spawn(async move {
         let mut recv = data_recv;
         let mut buf = vec![0u8; 64 * 1024];
+        let mut chunk = 0;
         loop {
             match recv.read(&mut buf).await {
                 Ok(Some(n)) if n > 0 => {
-                    output_log.event(format_args!("event=network_read bytes={n}"));
-                    if output_tx.send(buf[..n].to_vec()).await.is_err() {
+                    let read_at = Instant::now();
+                    chunk += 1;
+                    output_log.event_at(
+                        read_at,
+                        format_args!(
+                        "event=network_read connection={connection_number} chunk={chunk} bytes={n}"
+                    ),
+                    );
+                    if output_tx
+                        .send(NetworkOutput {
+                            chunk,
+                            read_at,
+                            bytes: buf[..n].to_vec(),
+                        })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -553,18 +615,26 @@ fn spawn_live_session(session: AttachedSession, log: InputLog) -> LiveHandles {
         }
     });
 
-    let (data_tx, mut data_out_rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+    let (data_tx, mut data_out_rx) = mpsc::unbounded_channel::<NetworkInput>();
     let data_writer = tokio::spawn(async move {
         let mut send = data_send;
-        while let Some((id, chunk)) = data_out_rx.recv().await {
+        while let Some(NetworkInput {
+            id,
+            queued_at,
+            bytes,
+        }) = data_out_rx.recv().await
+        {
             let start = Instant::now();
-            if send.write_all(&chunk).await.is_err() || send.flush().await.is_err() {
-                log.event(format_args!("event=send_failed id={id}"));
+            if send.write_all(&bytes).await.is_err() || send.flush().await.is_err() {
+                log.event(format_args!(
+                    "event=send_failed connection={connection_number} id={id}"
+                ));
                 break;
             }
             log.event(format_args!(
-                "event=network_write id={id} bytes={} write_us={}",
-                chunk.len(),
+                "event=network_write id={id} connection={connection_number} bytes={} queue_us={} write_us={}",
+                bytes.len(),
+                start.duration_since(queued_at).as_micros(),
                 start.elapsed().as_micros()
             ));
         }
@@ -875,7 +945,7 @@ async fn run_session(
     let (mut cols, mut rows) = term::terminal_size();
 
     log.event(format_args!(
-        "event=terminal interactive={interactive} cols={cols} rows={rows}"
+        "event=terminal interactive={interactive} local_edit={local_edit} cols={cols} rows={rows}"
     ));
     let (input_tx, mut input_rx) = mpsc::channel::<InputBatch>(64);
     let input_log = log.clone();
@@ -900,7 +970,7 @@ async fn run_session(
                 Ok(n) => {
                     id += 1;
                     let read_at = Instant::now();
-                    input_log.stdin(id, &buf[..n]);
+                    input_log.stdin(id, read_at, &buf[..n]);
                     if input_tx
                         .send(InputBatch {
                             id,
@@ -956,6 +1026,7 @@ async fn run_session(
     let mut pending_urgent: Vec<SignalKind> = Vec::new();
     let mut current_session_id: Option<String> = None;
     let mut consumed_offset: u64 = 0;
+    let mut connection_number = 0;
     let mut input_eof = false;
     let mut eof_idle_deadline: Option<Instant> = None;
     let mut cache_dirty = false;
@@ -1188,15 +1259,16 @@ async fn run_session(
             "attached"
         );
 
+        connection_number += 1;
         log.event(format_args!(
-            "event=attached replay_bytes={replay_len} queued_batches={} rtt_us={}",
+            "event=attached connection={connection_number} replay_bytes={replay_len} queued_batches={} rtt_us={}",
             pending_data.len(),
             attached.connection.rtt().as_micros()
         ));
-        let mut live = spawn_live_session(attached, log.clone());
+        let mut live = spawn_live_session(attached, log.clone(), connection_number);
         let had_pending_input = !pending_data.is_empty();
         for data in pending_data.drain(..) {
-            let _ = live.data_tx.send((0, data));
+            let _ = live.data_tx.send(NetworkInput::new(0, data));
         }
         for kind in pending_urgent.drain(..) {
             let _ = live.control_tx.send(ClientMessage::UrgentSignal(kind));
@@ -1229,8 +1301,8 @@ async fn run_session(
                     Some(chunk) => {
                         let now = Instant::now();
                         writer.set_network_rtt(connection.rtt());
-                        if let Err(e) = writer
-                            .write_authoritative(&chunk, now)
+                        if let Err(e) = chunk
+                            .render(&mut writer, &log, connection_number)
                             .context("write terminal output")
                         {
                             live.close(b"write error");
@@ -1238,10 +1310,14 @@ async fn run_session(
                         }
                         let outbound = writer.take_outbound();
                         if !outbound.is_empty() {
-                            let _ = data_tx.send((0, outbound));
+                            log.event(format_args!(
+                                "event=editor_forward connection={connection_number} chunk={} bytes={}",
+                                chunk.chunk, outbound.len()
+                            ));
+                            let _ = data_tx.send(NetworkInput::new(0, outbound));
                         }
                         consumed_offset =
-                            consumed_offset.saturating_add(chunk.len() as u64);
+                            consumed_offset.saturating_add(chunk.bytes.len() as u64);
                         if eof_idle_deadline.is_some() {
                             eof_idle_deadline = Some(now + EOF_IDLE_GRACE);
                         }
@@ -1279,7 +1355,7 @@ async fn run_session(
                                 live.close(b"write error");
                                 return Err(e);
                             }
-                            let _ = data_tx.send((id, data));
+                            let _ = data_tx.send(NetworkInput::new(id, data));
                             writer.sent(now);
                         } else if interactive {
                             if let Err(e) = writer
@@ -1299,6 +1375,7 @@ async fn run_session(
                         eof_idle_deadline = Some(now + EOF_IDLE_GRACE);
                     }
                     Some(InputBatch { id, read_at, bytes, keys }) => {
+                        let dispatched_at = Instant::now();
                         let mut data = Vec::new();
                         let mut urgent = Vec::new();
                         let detach = machine.process(&bytes, &mut data, &mut urgent);
@@ -1311,7 +1388,10 @@ async fn run_session(
                         }
                         let now = Instant::now();
                         let rtt = connection.rtt();
-                        log.event(format_args!("event=dispatch id={id} queue_us={} rtt_us={} bytes={} urgent={} detach={detach}", now.duration_since(read_at).as_micros(), rtt.as_micros(), data.len(), urgent.len()));
+                        if log.enabled() {
+                            let path = connection.stats().path;
+                            log.event_at(dispatched_at, format_args!("event=dispatch id={id} connection={connection_number} queue_us={} input_processing_us={} rtt_us={} lost_packets={} congestion_events={} bytes={} urgent={} detach={detach}", dispatched_at.duration_since(read_at).as_micros(), now.duration_since(dispatched_at).as_micros(), rtt.as_micros(), path.lost_packets, path.congestion_events, data.len(), urgent.len()));
+                        }
                         writer.set_network_rtt(rtt);
                         if !urgent.is_empty() || detach {
                             if let Err(e) = writer
@@ -1328,7 +1408,7 @@ async fn run_session(
                         if !data.is_empty() {
                             let data = writer.edit_input(data, now, keys).context("update terminal input")?;
                             let elapsed_us = read_at.elapsed().as_micros();
-                            let sent = !data.is_empty() && data_tx.send((id, data)).is_ok();
+                            let sent = !data.is_empty() && data_tx.send(NetworkInput::new(id, data)).is_ok();
                             log.event(format_args!("event=rendered id={id} elapsed_us={elapsed_us} queued={sent}"));
                             if sent {
                                 writer.sent(now);
@@ -1420,15 +1500,15 @@ async fn run_session(
                     tokio::select! {
                         maybe_output = live.output_rx.recv(), if output_open => match maybe_output {
                             Some(chunk) => {
-                                if let Err(e) = writer
-                                    .write_authoritative(&chunk, Instant::now())
+                                if let Err(e) = chunk
+                                    .render(&mut writer, &log, connection_number)
                                     .context("write terminal output")
                                 {
                                     live.close(b"write error");
                                     return Err(e);
                                 }
                                 consumed_offset =
-                                    consumed_offset.saturating_add(chunk.len() as u64);
+                                    consumed_offset.saturating_add(chunk.bytes.len() as u64);
                             }
                             None => output_open = false,
                         },
@@ -1451,14 +1531,14 @@ async fn run_session(
                 while let Ok(Some(chunk)) =
                     tokio::time::timeout_at(deadline, live.output_rx.recv()).await
                 {
-                    if let Err(e) = writer
-                        .write_authoritative(&chunk, Instant::now())
+                    if let Err(e) = chunk
+                        .render(&mut writer, &log, connection_number)
                         .context("write final terminal output")
                     {
                         live.close(b"write error");
                         return Err(e);
                     }
-                    consumed_offset = consumed_offset.saturating_add(chunk.len() as u64);
+                    consumed_offset = consumed_offset.saturating_add(chunk.bytes.len() as u64);
                 }
                 live.close(b"exited");
                 drop(live);

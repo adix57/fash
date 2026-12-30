@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 2048;
 
@@ -63,7 +63,7 @@ impl LogFile {
             dropped: AtomicUsize::new(0),
         });
         let file = Self { inner, worker };
-        file.log().event(format_args!("event=start version=2"));
+        file.log().event(format_args!("event=start version=3"));
         Ok(file)
     }
 
@@ -90,14 +90,17 @@ impl InputLog {
         self.0.is_some()
     }
 
-    pub fn stdin(&self, id: u64, bytes: &[u8]) {
+    pub fn stdin(&self, id: u64, at: Instant, bytes: &[u8]) {
         if self.0.is_some() {
             let backspaces = bytes.iter().filter(|&&b| matches!(b, 0x08 | 0x7f)).count();
             let enter = bytes.iter().any(|&b| matches!(b, b'\r' | b'\n'));
-            self.event(format_args!(
-                "event=stdin id={id} bytes={} backspaces={backspaces} enter={enter}",
-                bytes.len()
-            ));
+            self.event_at(
+                at,
+                format_args!(
+                    "event=stdin id={id} bytes={} backspaces={backspaces} enter={enter}",
+                    bytes.len()
+                ),
+            );
         }
     }
 
@@ -107,7 +110,7 @@ impl InputLog {
         }
     }
 
-    fn event_at(&self, at: Instant, record: fmt::Arguments<'_>) {
+    pub fn event_at(&self, at: Instant, record: fmt::Arguments<'_>) {
         if let Some(inner) = &self.0 {
             let line = format!(
                 "t_us={} {record}\n",
@@ -132,20 +135,75 @@ pub(crate) struct Key {
 
 impl Key {
     pub fn record(self, log: &InputLog, at: Instant, event: &str, result: &str, frame: u64) {
+        let elapsed = at.saturating_duration_since(self.at).as_micros();
         log.event_at(
             at,
             format_args!(
-                "event={event} id={} offset={} key={} result={result} frame={frame} elapsed_us={}",
+                "event={event} id={} offset={} key={} result={result} frame={frame} elapsed_us={elapsed} elapsed_ms={}.{:03}",
                 self.batch,
                 self.offset,
                 self.kind,
-                at.saturating_duration_since(self.at).as_micros()
+                elapsed / 1_000,
+                elapsed % 1_000,
             ),
         );
     }
 
     fn is_edit(self) -> bool {
         matches!(self.kind, "text" | "backspace" | "left" | "right")
+    }
+}
+
+/// Best-effort fallback for plain PTY echo when no prompt state can confirm it.
+/// Compare only the next literal output bytes, never search command output.
+/// Expected bytes live briefly in memory and are never written to the log.
+#[derive(Default)]
+pub(crate) struct PlainEchoTrace {
+    pending: VecDeque<(Key, u8, Instant)>,
+}
+
+impl PlainEchoTrace {
+    const LIMIT: usize = 64;
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    pub fn sent(&mut self, keys: &[Key], bytes: &[u8], at: Instant) {
+        if self.pending.len() + bytes.len() > Self::LIMIT
+            || keys.len() != bytes.len()
+            || !keys.iter().all(|key| key.kind == "text")
+            || !bytes.iter().all(|byte| matches!(byte, b' '..=b'~'))
+        {
+            self.clear();
+            return;
+        }
+        self.pending.extend(
+            keys.iter()
+                .copied()
+                .zip(bytes)
+                .map(|(key, &byte)| (key, byte, at)),
+        );
+    }
+
+    pub fn received(&mut self, bytes: &[u8], at: Instant) -> Vec<Key> {
+        let mut matched = Vec::new();
+        for &byte in bytes {
+            let Some(&(key, expected, sent_at)) = self.pending.front() else {
+                break;
+            };
+            if at < sent_at {
+                // This chunk was already waiting when input was dispatched.
+                break;
+            }
+            if byte != expected || at.duration_since(sent_at) > Duration::from_secs(2) {
+                self.clear();
+                return Vec::new();
+            }
+            self.pending.pop_front();
+            matched.push(key);
+        }
+        matched
     }
 }
 
@@ -198,6 +256,15 @@ impl KeyDecoder {
                     b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" => "home",
                     b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" => "end",
                     b"\x1b[3~" => "delete",
+                    b"\x1bd" | b"\x1bD" => "alt_delete_word",
+                    b"\x1b[3;5~" => "ctrl_delete",
+                    b"\x1b[3;3~" => "alt_delete",
+                    b"\x1b\x7f" | b"\x1b\x08" => "alt_backspace",
+                    b"\x1b." | b"\x1b_" => "alt_last_argument",
+                    b"\x1bc" => "alt_capitalize_word",
+                    b"\x1bl" => "alt_lowercase_word",
+                    b"\x1bu" => "alt_uppercase_word",
+                    b"\x1bt" => "alt_transpose_words",
                     b"\x1b[200~" => "paste_start",
                     b"\x1b[201~" => "paste_end",
                     b"\x1b[1;3D" | b"\x1bb" => "alt_left_word",
@@ -224,6 +291,7 @@ impl KeyDecoder {
                     0x1d => "ctrl_bracket",
                     0x01 => "ctrl_a",
                     0x05 => "ctrl_e",
+                    0x0c => "ctrl_l",
                     0x15 => "ctrl_u",
                     0x17 => "ctrl_w",
                     0x20..=0x7e => "text",
@@ -340,6 +408,7 @@ impl KeyTrace {
             if local {
                 for key in &self.pending {
                     key.record(log, at, "key_action", "delayed_write", self.frame);
+                    key.record(log, at, "key_display", "predicted_deferred", self.frame);
                 }
             }
             self.deferred = false;
@@ -365,6 +434,9 @@ impl KeyTrace {
                 "remote_only"
             };
             key.record(log, at, "key_action", result, self.frame);
+            if result == "local_write" {
+                key.record(log, at, "key_display", "predicted", self.frame);
+            }
         }
     }
 

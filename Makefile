@@ -1,6 +1,12 @@
 CARGO ?= cargo
+IS_ROOT := $(shell [ "$$(id -u)" -eq 0 ] && echo 1 || echo 0)
+ifeq ($(IS_ROOT),1)
 PREFIX ?= /usr/local
+else
+PREFIX ?= $(HOME)/.local
+endif
 BINDIR ?= $(PREFIX)/bin
+DATADIR ?= $(PREFIX)/share
 CERTS_DIR ?=
 SERVER_SAN ?=
 BENCH_ARGS ?=
@@ -44,12 +50,16 @@ bench: ## Run the loopback benchmark (BENCH_ARGS=...)
 certs: ## Generate mTLS certs (CERTS_DIR=... SERVER_SAN=...)
 	scripts/gen-certs.sh "$(CERTS_DIR)" "$(SERVER_SAN)"
 
-install: ## Build release binaries and install them with the system service
-	@if [ "$$(id -u)" -eq 0 ] && [ -n "$$SUDO_USER" ]; then \
-		user_home=$$(getent passwd "$$SUDO_USER" | cut -d: -f6); \
-		cargo_bin="$$user_home/.cargo/bin/cargo"; \
-		if [ -n "$$SUDO_USER" ] && [ -x "$$cargo_bin" ]; then \
-			runuser -u "$$SUDO_USER" -- env HOME="$$user_home" CARGO_HOME="$$user_home/.cargo" RUSTUP_HOME="$$user_home/.rustup" PATH="$$user_home/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$$cargo_bin" build --workspace --release --bins; \
+install: ## Install release binaries (user: ~/.local/bin; root: system-wide)
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		if [ -n "$$SUDO_USER" ]; then \
+			user_home=$$(getent passwd "$$SUDO_USER" | cut -d: -f6); \
+			cargo_bin="$$user_home/.cargo/bin/cargo"; \
+			if [ -x "$$cargo_bin" ]; then \
+				runuser -u "$$SUDO_USER" -- env HOME="$$user_home" CARGO_HOME="$$user_home/.cargo" RUSTUP_HOME="$$user_home/.rustup" PATH="$$user_home/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$$cargo_bin" build --workspace --release --bins; \
+			else \
+				$(CARGO) build --workspace --release --bins; \
+			fi; \
 		else \
 			$(CARGO) build --workspace --release --bins; \
 		fi; \
@@ -58,22 +68,39 @@ install: ## Build release binaries and install them with the system service
 	fi
 	install -Dm755 target/release/fashd "$(BINDIR)/fashd"
 	install -Dm755 target/release/fash "$(BINDIR)/fash"
-	install -Dm644 deploy/fashd-system.service "$(SYSTEMD_SYSTEM_UNIT_DIR)/fashd.service"
-	install -d -m755 /etc/fash
-	@if [ ! -e /etc/fash/config.toml ] && [ ! -L /etc/fash/config.toml ]; then \
-		install -m600 deploy/fashd-system.toml /etc/fash/config.toml; \
-	fi
-	@user_name="$${SUDO_USER:-root}"; \
-	user_home=$$(getent passwd "$$user_name" | cut -d: -f6); \
-	user_group=$$(id -gn "$$user_name"); \
-	user_config_dir="$$user_home/.config/fash"; \
-	install -d -m700 -o "$$user_name" -g "$$user_group" "$$user_config_dir"; \
-	if [ ! -e "$$user_config_dir/config.toml" ] && [ ! -L "$$user_config_dir/config.toml" ]; then \
-		install -m600 -o "$$user_name" -g "$$user_group" deploy/fash-client.toml "$$user_config_dir/config.toml"; \
+	install -Dm644 -t "$(DATADIR)/fash" scripts/fash.bash scripts/fash.zsh
+	@is_root=0; \
+	if [ "$$(id -u)" -eq 0 ]; then is_root=1; fi; \
+	if [ "$$is_root" -eq 1 ]; then \
+		install -Dm644 deploy/fashd-system.service "$(SYSTEMD_SYSTEM_UNIT_DIR)/fashd.service"; \
+		install -d -m755 /etc/fash; \
+		if [ ! -e /etc/fash/config.toml ] && [ ! -L /etc/fash/config.toml ]; then \
+			install -m600 deploy/fashd-system.toml /etc/fash/config.toml; \
+		fi; \
+		user_name="$${SUDO_USER:-root}"; \
+		user_home=$$(getent passwd "$$user_name" | cut -d: -f6); \
+		user_group=$$(id -gn "$$user_name"); \
+	else \
+		user_home="$$HOME"; \
+		user_group="$$(id -gn)"; \
 	fi; \
-	if [ ! -e "$$user_config_dir/fashd.toml" ] && [ ! -L "$$user_config_dir/fashd.toml" ]; then \
-		install -m600 -o "$$user_name" -g "$$user_group" deploy/fashd-user.toml "$$user_config_dir/fashd.toml"; \
-	fi
+	user_config_dir="$$user_home/.config/fash"; \
+	if [ "$$is_root" -eq 1 ]; then \
+		install -d -m700 -o "$$user_name" -g "$$user_group" "$$user_config_dir"; \
+	else \
+		install -d -m700 "$$user_config_dir"; \
+	fi; \
+	for pair in "config.toml:deploy/fash-client.toml" "fashd.toml:deploy/fashd-user.toml"; do \
+		dest="$$user_config_dir/$${pair%%:*}"; \
+		src="$${pair#*:}"; \
+		if [ ! -e "$$dest" ] && [ ! -L "$$dest" ]; then \
+			if [ "$$is_root" -eq 1 ]; then \
+				install -m600 -o "$$user_name" -g "$$user_group" "$$src" "$$dest"; \
+			else \
+				install -m600 "$$src" "$$dest"; \
+			fi; \
+		fi; \
+	done
 
 clean: ## Remove Cargo build artifacts
 	$(CARGO) clean

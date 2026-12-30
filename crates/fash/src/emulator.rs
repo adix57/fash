@@ -109,7 +109,9 @@ enum StreamState {
 pub(crate) enum PromptSignal {
     Start,
     LocalStart,
+    EditKeys { flags: Vec<u8>, word_chars: Vec<u8> },
     Ready { cursor: usize, text: Vec<u8> },
+    KeepRemote,
     Finish,
 }
 
@@ -259,10 +261,22 @@ impl AnsiStream {
                     match self.osc.take().as_deref() {
                         Some("777;fash;prompt") => self.signal = Some(PromptSignal::Start),
                         Some("777;fash;local") => self.signal = Some(PromptSignal::LocalStart),
+                        Some("777;fash;remote") => self.signal = Some(PromptSignal::KeepRemote),
+                        Some(value) if value.starts_with("777;fash;keys;") => {
+                            if let Some((flags, word_chars)) = value[14..].split_once(';') {
+                                if word_chars.bytes().all(|b| matches!(b, b' '..=b'~')) {
+                                    self.signal = Some(PromptSignal::EditKeys {
+                                        flags: flags.as_bytes().to_vec(),
+                                        word_chars: word_chars.as_bytes().to_vec(),
+                                    });
+                                }
+                            }
+                        }
                         Some(value) if value.starts_with("777;fash;line;") => {
                             if let Some((cursor, text)) = value[14..].split_once(';') {
                                 if let Ok(cursor) = cursor.parse::<usize>() {
                                     if cursor <= text.len()
+                                        && text.len() <= 4096
                                         && text.bytes().all(|b| matches!(b, b' '..=b'~'))
                                     {
                                         self.signal = Some(PromptSignal::Ready {
@@ -284,7 +298,8 @@ impl AnsiStream {
                     if let Some(osc) = &mut self.osc {
                         if byte.is_ascii()
                             && (osc.len() < 16
-                                || (osc.starts_with("777;fash;line;") && osc.len() < 4112))
+                                || (osc.starts_with("777;fash;keys;") && osc.len() < 121)
+                                || (osc.starts_with("777;fash;line;") && osc.len() < 4115))
                         {
                             osc.push(byte as char);
                         } else {

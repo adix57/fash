@@ -16,7 +16,7 @@ use crate::emulator::{
     append_restored_modes, append_sgr, CursorSnapshot, PromptSignal, RestoreCell, ShadowTerminal,
     SCREEN_RESET,
 };
-use crate::input_log::{InputLog, Key, KeyTrace};
+use crate::input_log::{InputLog, Key, KeyTrace, PlainEchoTrace};
 use crate::local_editor::Editor;
 use crate::predict::Predictor;
 use crate::prompt::Prompt;
@@ -56,6 +56,8 @@ pub struct ScreenWriter<W: Write> {
     emulator: ShadowTerminal,
     log: InputLog,
     trace: KeyTrace,
+    plain_echo: PlainEchoTrace,
+    local_wait: Option<Key>,
     editor: Option<Editor>,
     predictor: Predictor,
     prompt: Option<Prompt>,
@@ -72,6 +74,8 @@ impl<W: Write> ScreenWriter<W> {
             emulator: ShadowTerminal::new(cols, rows),
             log: InputLog::default(),
             trace: KeyTrace::default(),
+            plain_echo: PlainEchoTrace::default(),
+            local_wait: None,
             editor: None,
             predictor: Predictor::default(),
             prompt: None,
@@ -107,7 +111,7 @@ impl<W: Write> ScreenWriter<W> {
             editor.begin_draft();
         }
         self.append_paint(&mut frame);
-        self.write_frame(&frame, "input", Instant::now())
+        self.write_frame(&frame, "input", Instant::now()).map(drop)
     }
 
     pub(crate) fn cancel_draft(&mut self) -> io::Result<()> {
@@ -117,7 +121,7 @@ impl<W: Write> ScreenWriter<W> {
             editor.cancel();
         }
         self.append_paint(&mut frame);
-        self.write_frame(&frame, "input", Instant::now())
+        self.write_frame(&frame, "input", Instant::now()).map(drop)
     }
 
     pub(crate) fn edit_input(
@@ -127,13 +131,16 @@ impl<W: Write> ScreenWriter<W> {
         keys: Vec<Key>,
     ) -> io::Result<Vec<u8>> {
         if self.editor.is_none() {
+            if self.log.enabled() && !self.integrated {
+                self.plain_echo.sent(&keys, &data, now);
+            }
             self.local_input_with_keys(&data, now, keys)?;
             return Ok(data);
         }
         let mut frame = Vec::new();
-        self.append_withdraw(&mut frame);
         let editor = self.editor.as_mut().unwrap();
         let local = editor.active();
+        let before_mode = editor.mode();
         let before = editor.stats();
         let out = editor.input(
             &data,
@@ -142,9 +149,30 @@ impl<W: Write> ScreenWriter<W> {
                 .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE),
         );
         let after = editor.stats();
-        self.append_paint(&mut frame);
-        self.write_frame(&frame, "input", now)?;
-        let at = Instant::now();
+        editor.paint(&self.emulator, &mut frame);
+        let after_mode = editor.mode();
+        let previewed = editor.previewing() && local && !frame.is_empty();
+        let at = self.write_frame(&frame, "input", now)?;
+        if self.log.enabled() {
+            if !local && !out.is_empty() && out == data {
+                self.plain_echo.sent(&keys, &out, at);
+            } else if local || !out.is_empty() {
+                self.plain_echo.clear();
+            }
+            if before_mode != after_mode {
+                self.log.event_at(
+                    at,
+                    format_args!(
+                        "event=editor_transition from={before_mode} to={after_mode} frame={}",
+                        self.trace.frame()
+                    ),
+                );
+                if matches!(after_mode, "shell_handoff" | "waiting_next_prompt") {
+                    self.local_wait = keys.first().copied().filter(|_| keys.len() == 1);
+                }
+            }
+        }
+        let one_key = keys.len() == 1;
         for key in keys {
             let action = if after.2 > before.2 && out.is_empty() {
                 "queued"
@@ -160,6 +188,18 @@ impl<W: Write> ScreenWriter<W> {
                 "local_write"
             };
             key.record(&self.log, at, "key_action", action, self.trace.frame());
+            if action == "local_write" {
+                let result = if one_key { "local_edit" } else { "local_batch" };
+                key.record(&self.log, at, "key_display", result, self.trace.frame());
+            } else if previewed && one_key {
+                key.record(
+                    &self.log,
+                    at,
+                    "key_display",
+                    "predicted_word_edit",
+                    self.trace.frame(),
+                );
+            }
         }
         Ok(out)
     }
@@ -245,6 +285,8 @@ impl<W: Write> ScreenWriter<W> {
         self.emulator.discard_prompt_signal();
         self.typed_ahead = None;
         self.trace.reset();
+        self.plain_echo.clear();
+        self.local_wait = None;
         self.predictor.clear();
     }
 
@@ -260,28 +302,82 @@ impl<W: Write> ScreenWriter<W> {
 
     /// Write authoritative output bytes from the live stream.
     pub fn write_authoritative(&mut self, bytes: &[u8], now: Instant) -> io::Result<()> {
+        self.write_output(bytes, now, None).map(drop)
+    }
+
+    pub(crate) fn write_live_output(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        received_at: Instant,
+    ) -> io::Result<Instant> {
+        self.write_output(bytes, now, Some(received_at))
+    }
+
+    pub(crate) fn frame_number(&self) -> u64 {
+        self.trace.frame()
+    }
+
+    fn write_output(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        received_at: Option<Instant>,
+    ) -> io::Result<Instant> {
         if !self.interactive {
             self.out.write_all(bytes)?;
-            return self.out.flush();
+            self.out.flush()?;
+            return Ok(Instant::now());
         }
+        let plain_echo = received_at
+            .filter(|_| self.log.enabled())
+            .map(|at| self.plain_echo.received(bytes, at));
         // Compose withdraw + authoritative bytes + repaint into one terminal
         // write so partial echoes never flash an intermediate screen.
         let mut frame = Vec::with_capacity(bytes.len() + 128);
         self.append_withdraw(&mut frame);
         frame.extend_from_slice(bytes);
         let mut remaining = bytes;
+        let mut key_effect = None;
         while !remaining.is_empty() {
             let (consumed, signal) = self.emulator.feed_live(remaining);
             remaining = &remaining[consumed..];
             match signal {
+                Some(PromptSignal::EditKeys { flags, word_chars }) => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.set_next_edit_keys(flags, word_chars);
+                    }
+                }
                 Some(PromptSignal::LocalStart) if self.editor.is_some() => {
                     self.integrated = true;
-                    self.editor.as_mut().unwrap().start(&self.emulator);
+                    self.plain_echo.clear();
+                    let editor = self.editor.as_mut().unwrap();
+                    if let Some(key) = self.local_wait.take() {
+                        let result = if editor.mode() == "shell_handoff" {
+                            "shell_reply"
+                        } else {
+                            "prompt_return"
+                        };
+                        key_effect = Some((key, result));
+                    }
+                    editor.start(&self.emulator);
                     self.log.event(format_args!("event=local_prompt"));
                 }
                 Some(PromptSignal::Ready { text, cursor }) => {
+                    self.log
+                        .event(format_args!("event=editor_reply result=line"));
                     if let Some(editor) = &mut self.editor {
                         editor.returned(text, cursor);
+                    }
+                }
+                Some(PromptSignal::KeepRemote) => {
+                    self.log
+                        .event(format_args!("event=editor_reply result=remote"));
+                    if let Some(editor) = &mut self.editor {
+                        if let Some(key) = self.local_wait.take() {
+                            key_effect = Some((key, "shell_reply"));
+                        }
+                        editor.keep_remote();
                     }
                 }
                 Some(PromptSignal::Start) if self.editor.is_some() => {}
@@ -315,11 +411,34 @@ impl<W: Write> ScreenWriter<W> {
             }
         }
         self.append_paint(&mut frame);
-        self.write_frame(&frame, "output", now)
+        let at = self.write_frame(&frame, "output", now)?;
+        if let Some((key, result)) = key_effect {
+            key.record(&self.log, at, "key_effect", result, self.trace.frame());
+        }
+        if let (Some(received_at), Some(keys)) = (received_at, plain_echo) {
+            for key in keys {
+                key.record(
+                    &self.log,
+                    received_at,
+                    "key_echo",
+                    "stream_match",
+                    self.trace.frame(),
+                );
+                key.record(
+                    &self.log,
+                    at,
+                    "key_display",
+                    "stream_match",
+                    self.trace.frame(),
+                );
+            }
+        }
+        Ok(at)
     }
 
     fn start_prompt(&mut self, now: Instant) {
         self.integrated = true;
+        self.plain_echo.clear();
         self.predictor.reset();
         let ahead = self.typed_ahead.take().unwrap_or_default();
         self.prompt = match Prompt::start(&self.emulator).and_then(|mut prompt| {
@@ -461,25 +580,31 @@ impl<W: Write> ScreenWriter<W> {
             );
         }
         self.append_paint(&mut frame);
-        self.write_frame(&frame, "input", now)
+        self.write_frame(&frame, "input", now).map(drop)
     }
 
-    fn write_frame(&mut self, frame: &[u8], source: &str, now: Instant) -> io::Result<()> {
+    fn write_frame(&mut self, frame: &[u8], source: &str, now: Instant) -> io::Result<Instant> {
         let write_start = Instant::now();
         self.out.write_all(frame)?;
+        let flush_start = Instant::now();
         self.out.flush()?;
-        if !self.log.enabled() {
-            return Ok(());
-        }
         let written_at = Instant::now();
-        let write_us = written_at.duration_since(write_start).as_micros();
+        if !self.log.enabled() {
+            return Ok(written_at);
+        }
+        let render_us = write_start.saturating_duration_since(now).as_micros();
+        let write_us = flush_start.duration_since(write_start).as_micros();
+        let flush_us = written_at.duration_since(flush_start).as_micros();
         let (len, cursor, pending) = if let Some(editor) = &self.editor {
             editor.stats()
         } else {
             self.prompt.as_ref().map_or((0, 0, 0), Prompt::stats)
         };
-        let mode = if self.editing_locally() {
-            "local"
+        let mode = if let Some(editor) = &self.editor {
+            match editor.mode() {
+                "remote" if !self.integrated => "waiting_live_prompt",
+                mode => mode,
+            }
         } else if self.prompt.is_some() {
             "prompt"
         } else if self.integrated {
@@ -497,11 +622,12 @@ impl<W: Write> ScreenWriter<W> {
             frame.len(),
         );
         let frame_id = self.trace.frame();
-        self.log.event(format_args!(
-            "event=frame frame={frame_id} source={source} mode={mode} awaiting_echo={awaiting} bytes={} painted={painted} line_len={len} cursor={cursor} pending={pending} grounded={} write_us={write_us} total_us={}",
-            frame.len(), self.emulator.is_grounded(), now.elapsed().as_micros()
+        let paint_allowed = self.emulator.can_predict();
+        self.log.event_at(written_at, format_args!(
+            "event=frame frame={frame_id} source={source} mode={mode} awaiting_echo={awaiting} bytes={} painted={painted} line_len={len} cursor={cursor} pending={pending} grounded={} paint_allowed={paint_allowed} render_us={render_us} write_us={write_us} flush_us={flush_us} total_us={}",
+            frame.len(), self.emulator.is_grounded(), written_at.saturating_duration_since(now).as_micros()
         ));
-        Ok(())
+        Ok(written_at)
     }
 
     /// Control input, urgent signals, or detach prefixes withdraw predictions.
@@ -515,6 +641,8 @@ impl<W: Write> ScreenWriter<W> {
         self.prompt = None;
         self.typed_ahead = None;
         self.trace.reset();
+        self.plain_echo.clear();
+        self.local_wait = None;
         self.predictor.interrupt();
         self.out.write_all(&frame)?;
         self.out.flush()
@@ -908,6 +1036,84 @@ mod tests {
     }
 
     #[test]
+    fn input_log_distinguishes_waiting_for_a_live_prompt_from_local_editing() {
+        use crate::input_log::KeyDecoder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.log");
+        let file = crate::input_log::LogFile::create(&path).unwrap();
+        let mut writer = ScreenWriter::new(Vec::new(), 20, 4, true);
+        let log = file.log();
+        writer.set_input_log(log.clone());
+        writer.enable_local_editor();
+        let now = Instant::now();
+        writer.start_full_replay(LOCAL_MARKER, now).unwrap();
+        assert_eq!(edit(&mut writer, b"x"), b"x");
+        writer.write_authoritative(LOCAL_MARKER, now).unwrap();
+        let mut decoder = KeyDecoder::default();
+        let keys = decoder.read(&log, 2, now, b"x");
+        assert!(writer
+            .edit_input(b"x".to_vec(), now, keys)
+            .unwrap()
+            .is_empty());
+        let keys = decoder.read(&log, 3, now, b"\r");
+        assert_eq!(
+            writer.edit_input(b"\r".to_vec(), now, keys).unwrap(),
+            b"x\r"
+        );
+        writer.write_authoritative(LOCAL_MARKER, now).unwrap();
+        file.finish().unwrap();
+
+        let trace = std::fs::read_to_string(path).unwrap();
+        assert!(trace.contains("source=input mode=waiting_live_prompt "));
+        assert!(trace.contains("event=local_prompt"));
+        assert!(trace.contains("source=input mode=local "));
+        assert!(trace.contains("event=key_display id=2 offset=0 key=text result=local_edit"));
+        assert!(trace.contains("event=key_effect id=3 offset=0 key=enter result=prompt_return"));
+    }
+
+    #[test]
+    fn input_log_links_plain_echo_without_guessing_across_unrelated_output() {
+        use crate::input_log::{KeyDecoder, LogFile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.log");
+        let file = LogFile::create(&path).unwrap();
+        let log = file.log();
+        let mut writer = ScreenWriter::new(Vec::new(), 20, 4, true);
+        writer.enable_local_editor();
+        writer.set_input_log(log.clone());
+        let now = Instant::now();
+        let mut decoder = KeyDecoder::default();
+        let keys = decoder.read(&log, 1, now, b"abc");
+        assert_eq!(
+            writer.edit_input(b"abc".to_vec(), now, keys).unwrap(),
+            b"abc"
+        );
+        // The output was queued before the current keys could have been sent.
+        writer.write_live_output(b"a", now, now).unwrap();
+        let received_at = Instant::now();
+        writer
+            .write_live_output(b"a", received_at, received_at)
+            .unwrap();
+        let received_at = Instant::now();
+        writer
+            .write_live_output(b"\x1b[0mbc", received_at, received_at)
+            .unwrap();
+        file.finish().unwrap();
+
+        let trace = std::fs::read_to_string(path).unwrap();
+        assert!(trace.contains("event=key_echo id=1 offset=0 key=text result=stream_match frame=3"));
+        assert!(
+            trace.contains("event=key_display id=1 offset=0 key=text result=stream_match frame=3")
+        );
+        assert!(!trace.contains("event=key_display id=1 offset=1"));
+        assert!(!trace.contains("event=key_display id=1 offset=2"));
+        assert!(!trace.contains("abc"));
+        assert!(trace.contains("elapsed_ms="));
+    }
+
+    #[test]
     fn local_edits_wrap_and_only_submit_once() {
         let mut writer = local_writer();
         assert!(edit(&mut writer, b"echo abcdefghijklmnopqrstu").is_empty());
@@ -923,6 +1129,29 @@ mod tests {
             .unwrap();
         assert_physical_matches(&writer);
         assert!(writer.take_outbound().is_empty());
+    }
+
+    #[test]
+    fn local_edits_leave_the_unchanged_prefix_on_screen() {
+        let mut writer = local_writer();
+        assert!(edit(&mut writer, b"echo").is_empty());
+
+        let start = writer.inner().len();
+        assert!(edit(&mut writer, b" x").is_empty());
+        let update = &writer.inner()[start..];
+        assert!(update.windows(2).any(|bytes| bytes == b" x"));
+        assert!(!update.windows(4).any(|bytes| bytes == b"echo"));
+        check_line(&writer, "echo x", 6);
+
+        let start = writer.inner().len();
+        assert!(edit(&mut writer, b"\x1b[D").is_empty());
+        assert_eq!(&writer.inner()[start..], b"\x1b[1;8H");
+        check_line(&writer, "echo x", 5);
+
+        assert!(edit(&mut writer, b"\x7f").is_empty());
+        check_line(&writer, "echox", 4);
+        writer.finish().unwrap();
+        assert_physical_matches(&writer);
     }
 
     #[test]
@@ -992,6 +1221,76 @@ mod tests {
         check_line(&writer, "ecXho hi", 3);
         assert_eq!(edit(&mut writer, b"\r"), b"ecXho hi\r");
         assert!(writer.take_outbound().is_empty());
+    }
+
+    #[test]
+    fn zsh_handoff_keeps_an_unsupported_line_in_the_shell() {
+        let mut writer = local_writer();
+        assert_eq!(edit(&mut writer, b"\tX"), b"\t\x1b[99~");
+        assert!(edit(&mut writer, b"Y").is_empty());
+        for byte in b"      \x1b]777;fash;remote\x07" {
+            writer
+                .write_authoritative(&[*byte], Instant::now())
+                .unwrap();
+        }
+        assert!(!writer.editing_locally());
+        assert_eq!(writer.take_outbound(), b"XY");
+        assert!(writer.take_outbound().is_empty());
+        assert_physical_matches(&writer);
+        assert_eq!(edit(&mut writer, b"\r"), b"\r");
+        writer
+            .write_authoritative(b"\r\n$ \x1b]777;fash;local\x07", Instant::now())
+            .unwrap();
+        assert!(edit(&mut writer, b"next").is_empty());
+    }
+
+    #[test]
+    fn zsh_word_delete_previews_with_shell_word_chars_and_reconciles() {
+        let mut writer = local_writer();
+        let now = Instant::now();
+        for byte in b"\x1b]777;fash;keys;00100000000;/\x07\x1b]777;fash;local\x07" {
+            writer.write_authoritative(&[*byte], now).unwrap();
+        }
+        assert!(edit(&mut writer, b"some/path tail\x01").is_empty());
+        assert!(edit(&mut writer, b"\x1b[3;").is_empty());
+        let mut expected = b"\x1b[98~some/path tail\x1b[201~".to_vec();
+        expected.extend(b"\x1b[D".repeat(b"some/path tail".len()));
+        expected.extend_from_slice(b"\x1b[3;5~\x1b[99~");
+        assert_eq!(edit(&mut writer, b"5~"), expected);
+        check_line(&writer, " tail", 0);
+
+        // Zsh performed the real kill, so subsequent yank can use its ring.
+        writer
+            .write_authoritative(b"\x1b]777;fash;line;0; tail\x07\x1b]777;fash;keys;00100000000;/\x07\x1b]777;fash;local\x07", now)
+            .unwrap();
+        assert!(edit(&mut writer, b"X").is_empty());
+        check_line(&writer, "X tail", 1);
+    }
+
+    #[test]
+    fn zsh_backward_kill_previews_and_custom_bindings_get_no_query() {
+        let mut writer = local_writer();
+        let now = Instant::now();
+        writer
+            .write_authoritative(
+                b"\x1b]777;fash;keys;00001000000;_\x07\x1b]777;fash;local\x07",
+                now,
+            )
+            .unwrap();
+        assert!(edit(&mut writer, b"echo one_two").is_empty());
+        assert_eq!(
+            edit(&mut writer, b"\x1b\x7f"),
+            b"\x1b[98~echo one_two\x1b[201~\x1b\x7f\x1b[99~"
+        );
+        check_line(&writer, "echo ", 5);
+        writer
+            .write_authoritative(b"\x1b]777;fash;line;5;echo \x07\x1b]777;fash;keys;00000000000;_\x07\x1b]777;fash;local\x07", now)
+            .unwrap();
+        assert_eq!(
+            edit(&mut writer, b"\x1b\x7fx"),
+            b"\x1b[98~echo \x1b[201~\x1b\x7fx"
+        );
+        assert_eq!(edit(&mut writer, b"y"), b"y");
     }
 
     #[test]

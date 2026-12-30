@@ -7,43 +7,88 @@ use std::io::Write;
 const LIMIT: usize = 4096;
 const QUERY: &[u8] = b"\x1b[99~";
 
-#[derive(Default)]
+enum ZshAction {
+    KillForward,
+    KillBackward,
+    ShellOnly,
+}
+
+// Ordered to match scripts/fash.zsh. A binding can be previewed only when
+// Zsh confirmed that it uses the corresponding built-in widget.
+const ZSH_EDIT_KEYS: [(&[u8], ZshAction); 11] = [
+    (b"\x1bd", ZshAction::KillForward),
+    (b"\x1bD", ZshAction::KillForward),
+    (b"\x1b[3;5~", ZshAction::KillForward),
+    (b"\x1b[3;3~", ZshAction::KillForward),
+    (b"\x1b\x7f", ZshAction::KillBackward),
+    (b"\x1b\x08", ZshAction::KillBackward),
+    (b"\x1bc", ZshAction::ShellOnly),
+    (b"\x1bl", ZshAction::ShellOnly),
+    (b"\x1bu", ZshAction::ShellOnly),
+    (b"\x1bt", ZshAction::ShellOnly),
+    (b"\x0c", ZshAction::ShellOnly),
+];
+
+struct ZshEditKeys {
+    flags: Vec<u8>,
+    word_chars: Vec<u8>,
+}
+
+fn partial_escape(bytes: &[u8]) -> bool {
+    matches!(bytes, b"\x1b" | b"\x1b[" | b"\x1bO")
+        || (bytes.starts_with(b"\x1b[")
+            && bytes.len() < 32
+            && bytes[2..].iter().all(|byte| (0x20..=0x3f).contains(byte)))
+}
+
+#[derive(Clone, Default)]
 struct Line {
     text: Vec<u8>,
     cursor: usize,
 }
 
+struct Overlay {
+    origin: CursorSnapshot,
+    text: Vec<u8>,
+    cursor: (usize, usize),
+    restore: Vec<u8>,
+}
+
 impl Line {
-    fn left_word(&self) -> usize {
+    fn left_word(&self, word_chars: &[u8]) -> usize {
         let mut i = self.cursor;
-        while i > 0 && !self.text[i - 1].is_ascii_alphanumeric() {
+        let is_word = |byte: u8| byte.is_ascii_alphanumeric() || word_chars.contains(&byte);
+        while i > 0 && !is_word(self.text[i - 1]) {
             i -= 1;
         }
-        while i > 0 && self.text[i - 1].is_ascii_alphanumeric() {
+        while i > 0 && is_word(self.text[i - 1]) {
             i -= 1;
         }
         i
     }
 
-    fn right_word(&self) -> usize {
+    fn right_word(&self, word_chars: &[u8]) -> usize {
         let mut i = self.cursor;
-        while i < self.text.len() && !self.text[i].is_ascii_alphanumeric() {
+        let is_word = |byte: u8| byte.is_ascii_alphanumeric() || word_chars.contains(&byte);
+        while i < self.text.len() && !is_word(self.text[i]) {
             i += 1;
         }
-        while i < self.text.len() && self.text[i].is_ascii_alphanumeric() {
+        while i < self.text.len() && is_word(self.text[i]) {
             i += 1;
         }
         i
     }
 
-    fn transfer(&self, bracketed: bool) -> Vec<u8> {
+    fn transfer(&self, bracketed: bool, zsh: bool) -> Vec<u8> {
         let mut out = Vec::new();
         if !self.text.is_empty() {
-            if bracketed {
+            if zsh {
+                out.extend_from_slice(b"\x1b[98~");
+            } else if bracketed {
                 out.extend_from_slice(b"\x1b[200~");
             }
             out.extend_from_slice(&self.text);
-            if bracketed {
+            if zsh || bracketed {
                 out.extend_from_slice(b"\x1b[201~");
             }
         }
@@ -65,7 +110,10 @@ pub(crate) struct Editor {
     buffered: Vec<u8>,
     outbound: Vec<u8>,
     saved: Option<Line>,
-    restore: Vec<u8>,
+    overlay: Option<Overlay>,
+    next_edit_keys: Option<ZshEditKeys>,
+    edit_keys: Option<ZshEditKeys>,
+    preview: Option<(CursorSnapshot, Line)>,
 }
 
 impl Editor {
@@ -82,7 +130,23 @@ impl Editor {
         self.line.is_some()
     }
 
+    pub(crate) fn mode(&self) -> &'static str {
+        if self.handoff {
+            "shell_handoff"
+        } else if self.pending_prompt {
+            "waiting_next_prompt"
+        } else if self.early {
+            "draft"
+        } else if self.active() {
+            "local"
+        } else {
+            "remote"
+        }
+    }
+
     pub fn start(&mut self, terminal: &ShadowTerminal) {
+        self.edit_keys = self.next_edit_keys.take();
+        self.preview = None;
         self.submitted = None;
         self.pending_prompt = false;
         self.passthrough = false;
@@ -100,12 +164,13 @@ impl Editor {
             self.early = false;
             if !self.buffered.is_empty() {
                 let pending = std::mem::take(&mut self.buffered);
-                self.outbound = self.input(
+                let outbound = self.input(
                     &pending,
                     terminal
                         .mode()
                         .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE),
                 );
+                self.outbound.extend(outbound);
             }
         }
     }
@@ -129,7 +194,28 @@ impl Editor {
         }
     }
 
+    pub fn keep_remote(&mut self) {
+        if self.handoff {
+            self.preview = None;
+            self.handoff = false;
+            self.queued = false;
+            self.outbound.append(&mut self.buffered);
+        }
+    }
+
+    pub fn set_next_edit_keys(&mut self, flags: Vec<u8>, word_chars: Vec<u8>) {
+        self.next_edit_keys = (flags.len() == ZSH_EDIT_KEYS.len()
+            && flags.iter().all(|flag| matches!(flag, b'0' | b'1'))
+            && word_chars.len() <= 95)
+            .then_some(ZshEditKeys { flags, word_chars });
+    }
+
+    pub fn previewing(&self) -> bool {
+        self.preview.is_some()
+    }
+
     pub fn resize(&mut self, terminal: &ShadowTerminal) {
+        self.preview = None;
         if self.line.is_some() && !self.early {
             self.origin = terminal.visible_cursor();
             self.early = self.origin.is_none();
@@ -137,6 +223,9 @@ impl Editor {
     }
 
     pub fn disconnect(&mut self) {
+        self.next_edit_keys = None;
+        self.edit_keys = None;
+        self.preview = None;
         self.saved = self.line.take().or_else(|| self.saved.take());
         self.buffered.clear();
         self.outbound.clear();
@@ -151,6 +240,7 @@ impl Editor {
     }
 
     pub fn cancel(&mut self) {
+        self.preview = None;
         self.sequence.clear();
         self.queued = false;
         self.buffered.clear();
@@ -163,6 +253,8 @@ impl Editor {
     }
 
     pub fn output(&mut self, terminal: &ShadowTerminal) {
+        // Never cover output from the shell with a speculative deletion.
+        self.preview = None;
         if !terminal.is_grounded() {
             return;
         }
@@ -209,15 +301,20 @@ impl Editor {
         for (i, &byte) in data.iter().enumerate() {
             if byte == 0x1b || !self.sequence.is_empty() {
                 self.sequence.push(byte);
+                if partial_escape(&self.sequence) {
+                    continue;
+                }
                 match self.sequence.as_slice() {
-                    b"\x1b" | b"\x1b[" | b"\x1bO" | b"\x1b[1" | b"\x1b[1;" | b"\x1b[1;5"
-                    | b"\x1b[3" | b"\x1b[4" | b"\x1b[1;3" => continue,
                     b"\x1b[D" | b"\x1bOD" => line.cursor = line.cursor.saturating_sub(1),
                     b"\x1b[C" | b"\x1bOC" => line.cursor = (line.cursor + 1).min(line.text.len()),
                     b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" => line.cursor = 0,
                     b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" => line.cursor = line.text.len(),
-                    b"\x1bb" | b"\x1b[1;5D" | b"\x1b[1;3D" => line.cursor = line.left_word(),
-                    b"\x1bf" | b"\x1b[1;5C" | b"\x1b[1;3C" => line.cursor = line.right_word(),
+                    b"\x1bb" | b"\x1b[5D" | b"\x1b[1;5D" | b"\x1b[1;3D" => {
+                        line.cursor = line.left_word(&[]);
+                    }
+                    b"\x1bf" | b"\x1b[5C" | b"\x1b[1;5C" | b"\x1b[1;3C" => {
+                        line.cursor = line.right_word(&[]);
+                    }
                     b"\x1b[3~" => {
                         if line.cursor < line.text.len() {
                             line.text.remove(line.cursor);
@@ -236,7 +333,7 @@ impl Editor {
                     if self.early || self.pending_prompt {
                         return Vec::new();
                     }
-                    let mut out = line.transfer(bracketed);
+                    let mut out = line.transfer(bracketed, self.edit_keys.is_some());
                     out.push(b'\r');
                     self.submitted = Some(std::mem::take(line));
                     self.pending_prompt = true;
@@ -253,7 +350,7 @@ impl Editor {
                     line.cursor = 0;
                 }
                 0x17 => {
-                    let start = line.left_word();
+                    let start = line.left_word(&[]);
                     line.text.drain(start..line.cursor);
                     line.cursor = start;
                 }
@@ -279,13 +376,12 @@ impl Editor {
             return Vec::new();
         }
         let line = self.line.take().unwrap();
-        let mut out = line.transfer(bracketed);
+        let mut out = line.transfer(bracketed, self.edit_keys.is_some());
         for _ in line.cursor..line.text.len() {
             out.extend_from_slice(b"\x1b[D");
         }
         out.extend_from_slice(action);
-        // Never send a query into a running command or the middle of a paste.
-        if matches!(
+        let legacy_query = matches!(
             action,
             b"\t"
                 | b"\x1b[A"
@@ -297,7 +393,33 @@ impl Editor {
                 | b"\x14"
                 | b"\x19"
                 | b"\x1f"
-        ) {
+        );
+        // For advertised Zsh keys, honor the shell's actual bindings. Never
+        // append the query after an unknown/custom action or inside a paste.
+        let mut query = legacy_query;
+        if let Some(keys) = &self.edit_keys {
+            if let Some((index, (_, operation))) = ZSH_EDIT_KEYS
+                .iter()
+                .enumerate()
+                .find(|(_, (sequence, _))| *sequence == action)
+            {
+                query = keys.flags[index] == b'1';
+                if query {
+                    let range = match operation {
+                        ZshAction::KillForward => line.cursor..line.right_word(&keys.word_chars),
+                        ZshAction::KillBackward => line.left_word(&keys.word_chars)..line.cursor,
+                        ZshAction::ShellOnly => line.cursor..line.cursor,
+                    };
+                    if let Some(origin) = self.origin.filter(|_| !range.is_empty()) {
+                        let mut edited = line.clone();
+                        edited.cursor = range.start;
+                        edited.text.drain(range);
+                        self.preview = Some((origin, edited));
+                    }
+                }
+            }
+        }
+        if query {
             out.extend_from_slice(QUERY);
             self.handoff = true;
             self.buffered.extend_from_slice(tail);
@@ -310,18 +432,24 @@ impl Editor {
     }
 
     pub fn withdraw(&mut self, frame: &mut Vec<u8>) {
-        frame.append(&mut self.restore);
+        if let Some(mut overlay) = self.overlay.take() {
+            frame.append(&mut overlay.restore);
+        }
     }
 
-    /// Draw a temporary overlay over blank prompt cells. The saved underlay
-    /// is restored before the next authoritative write, resize or detach.
+    /// Update a temporary overlay, leaving unchanged cells in place on local
+    /// edits. Authoritative writes, resize and detach restore the underlay first.
     pub fn paint(&mut self, terminal: &ShadowTerminal, frame: &mut Vec<u8>) {
-        if !terminal.can_predict() {
-            return;
+        if self.update_overlay(terminal, frame).is_none() {
+            self.withdraw(frame);
         }
-        let Some(base) = terminal.visible_cursor() else {
-            return;
-        };
+    }
+
+    fn update_overlay(&mut self, terminal: &ShadowTerminal, frame: &mut Vec<u8>) -> Option<()> {
+        if !terminal.can_predict() {
+            return None;
+        }
+        let base = terminal.visible_cursor()?;
         let cols = terminal.cols();
         let rows = terminal.rows();
         let mut hint = Vec::new();
@@ -331,9 +459,7 @@ impl Editor {
             && !self.early
             && !self.queued;
         let (origin, text, cursor) = if next_draft {
-            let Some(origin) = self.origin else {
-                return;
-            };
+            let origin = self.origin?;
             let submitted = &self.submitted.as_ref().unwrap().text;
             let draft = self.line.as_ref().unwrap();
             hint.extend_from_slice(submitted);
@@ -344,7 +470,9 @@ impl Editor {
             hint.extend_from_slice(&draft.text);
             (origin, hint.as_slice(), cursor)
         } else if self.passthrough {
-            return;
+            return None;
+        } else if let Some((origin, line)) = &self.preview {
+            (*origin, line.text.as_slice(), line.cursor)
         } else if self.early || self.queued {
             let label = if self.early {
                 "draft> "
@@ -370,55 +498,83 @@ impl Editor {
         {
             (origin, line.text.as_slice(), line.cursor)
         } else {
-            return;
+            return None;
         };
         if text.is_empty() {
-            return;
+            return None;
         }
         let capacity = (rows - origin.row) * cols - origin.col;
         let cursor = cursor.min(capacity.saturating_sub(1));
-        let first = if cursor >= capacity {
-            cursor + 1 - capacity
-        } else {
-            0
-        };
-        let visible = &text[first..text.len().min(first + capacity)];
+        let visible = &text[..text.len().min(capacity)];
         let pos = |i: usize| {
             (
                 origin.row + (origin.col + i) / cols,
                 (origin.col + i) % cols,
             )
         };
+        let old = self.overlay.as_ref().filter(|old| old.origin == origin);
+        let previous = old.map_or(&[][..], |old| old.text.as_slice());
+        let unchanged = visible
+            .iter()
+            .zip(previous)
+            .take_while(|(a, b)| a == b)
+            .count();
         let mut restore = Vec::new();
         let mut previous_style = None;
         let mut paint = Vec::new();
-        append_sgr(&mut paint, &terminal.template_style());
-        for (i, &byte) in visible.iter().enumerate() {
+        let style = terminal.template_style();
+        for i in 0..visible.len().max(previous.len()) {
             let (row, col) = pos(i);
-            let Some(cell) = terminal.underlay_cell(row, col) else {
-                return;
-            };
-            if i == 0 || col == 0 {
+            let cell = terminal.underlay_cell(row, col)?;
+            if let Some(&byte) = visible.get(i) {
+                if i == 0 || col == 0 {
+                    move_to(&mut restore, row, col);
+                }
+                if previous_style != Some(cell.style) {
+                    append_sgr(&mut restore, &cell.style);
+                    previous_style = Some(cell.style);
+                }
+                write!(&mut restore, "{}", cell.ch).unwrap();
+                if i >= unchanged {
+                    if i == unchanged {
+                        append_sgr(&mut paint, &style);
+                    }
+                    if i == unchanged || col == 0 {
+                        move_to(&mut paint, row, col);
+                    }
+                    paint.push(byte);
+                }
+            } else {
                 move_to(&mut paint, row, col);
-                move_to(&mut restore, row, col);
+                append_sgr(&mut paint, &cell.style);
+                write!(&mut paint, "{}", cell.ch).unwrap();
             }
-            paint.push(byte);
-            if previous_style != Some(cell.style) {
-                append_sgr(&mut restore, &cell.style);
-                previous_style = Some(cell.style);
-            }
-            write!(&mut restore, "{}", cell.ch).unwrap();
         }
-        let (row, col) = pos(cursor - first);
-        if self.queued {
-            move_to(&mut paint, base.row, base.col);
+        let cursor = if self.queued {
+            (base.row, base.col)
         } else {
-            move_to(&mut paint, row, col);
+            pos(cursor)
+        };
+        if !paint.is_empty() || old.is_none_or(|old| old.cursor != cursor) {
+            if visible.len() < previous.len() {
+                append_sgr(&mut paint, &style);
+            }
+            move_to(&mut paint, cursor.0, cursor.1);
         }
-        append_sgr(&mut restore, &terminal.template_style());
+        append_sgr(&mut restore, &style);
         move_to(&mut restore, base.row, base.col);
-        self.restore = restore;
+        let text = visible.to_vec();
+        if old.is_none() {
+            self.withdraw(frame);
+        }
+        self.overlay = Some(Overlay {
+            origin,
+            text,
+            cursor,
+            restore,
+        });
         frame.extend(paint);
+        Some(())
     }
 }
 
